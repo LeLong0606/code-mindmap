@@ -117,6 +117,7 @@ export type FullGraphPayload = {
   nodes: FileNodeInfo[];
   edges: ImpactEdgePayload[];
   totalSymbols: number;
+  cycleGroups: number[][];
 };
 
 export type SymbolRefPayload = {

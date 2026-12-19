@@ -434,6 +434,86 @@ impl CodeGraph {
         }
         refs
     }
+
+    /// Returns sorted SCC groups (each with size >= 2) representing distinct circular dependency cycles.
+    pub fn find_cycle_groups(&self) -> Vec<Vec<FileId>> {
+        let n = self.files.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut index_counter = 0usize;
+        let mut indices: Vec<Option<usize>> = vec![None; n];
+        let mut lowlink: Vec<usize> = vec![0; n];
+        let mut on_stack: Vec<bool> = vec![false; n];
+        let mut tarjan_stack: Vec<FileId> = Vec::new();
+        let mut call_stack: Vec<(FileId, usize)> = Vec::new();
+        let mut groups: Vec<Vec<FileId>> = Vec::new();
+
+        for start in 0..n {
+            if indices[start].is_some() {
+                continue;
+            }
+            indices[start] = Some(index_counter);
+            lowlink[start] = index_counter;
+            index_counter += 1;
+            on_stack[start] = true;
+            tarjan_stack.push(start);
+            call_stack.push((start, 0));
+
+            while let Some((v, edge_idx)) = call_stack.last_mut() {
+                let v_id = *v;
+                let adj = self.imports.get(&v_id);
+                let adj_len = adj.map_or(0, Vec::len);
+
+                if *edge_idx < adj_len {
+                    let w = adj.unwrap()[*edge_idx].to_file;
+                    *edge_idx += 1;
+                    if w >= n {
+                        continue;
+                    }
+                    if indices[w].is_none() {
+                        indices[w] = Some(index_counter);
+                        lowlink[w] = index_counter;
+                        index_counter += 1;
+                        on_stack[w] = true;
+                        tarjan_stack.push(w);
+                        call_stack.push((w, 0));
+                    } else if on_stack[w] {
+                        if let Some(w_idx) = indices[w] {
+                            if w_idx < lowlink[v_id] {
+                                lowlink[v_id] = w_idx;
+                            }
+                        }
+                    }
+                } else {
+                    if Some(lowlink[v_id]) == indices[v_id] {
+                        let mut scc = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            scc.push(w);
+                            if w == v_id {
+                                break;
+                            }
+                        }
+                        if scc.len() >= 2 {
+                            scc.sort_unstable();
+                            groups.push(scc);
+                        }
+                    }
+                    call_stack.pop();
+                    if let Some((parent, _)) = call_stack.last() {
+                        let p_id = *parent;
+                        if lowlink[v_id] < lowlink[p_id] {
+                            lowlink[p_id] = lowlink[v_id];
+                        }
+                    }
+                }
+            }
+        }
+
+        groups.sort_by_key(|g| g[0]);
+        groups
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -584,5 +664,33 @@ mod tests {
         assert!(!refs.iter().any(|r| r.file_id == 1 && r.line == 1));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_cycle_groups_separates_distinct_cycles_with_bridge() {
+        let mut g = CodeGraph::default();
+        for id in 0..6 {
+            g.files.push(FileNode {
+                id,
+                rel_path: format!("f{id}.ts"),
+                abs_path: PathBuf::from(format!("f{id}.ts")),
+                language: "typescript".into(),
+                mtime_ms: 1,
+                symbols: vec![],
+            });
+        }
+        g.rebuild_adjacency(vec![
+            // Cycle 1: 0 <-> 1
+            RefEdge { from_file: 0, to_file: 1, kind: EdgeKind::Import, symbol_hint: None },
+            RefEdge { from_file: 1, to_file: 0, kind: EdgeKind::Import, symbol_hint: None },
+            // One-way bridge from Cycle 1 to Cycle 2 (must NOT merge them)
+            RefEdge { from_file: 0, to_file: 2, kind: EdgeKind::Import, symbol_hint: None },
+            // Cycle 2: 2 <-> 3
+            RefEdge { from_file: 2, to_file: 3, kind: EdgeKind::Import, symbol_hint: None },
+            RefEdge { from_file: 3, to_file: 2, kind: EdgeKind::Import, symbol_hint: None },
+            // Acyclic nodes: 4 -> 0, 5 isolated
+            RefEdge { from_file: 4, to_file: 0, kind: EdgeKind::Import, symbol_hint: None },
+        ]);
+        assert_eq!(g.find_cycle_groups(), vec![vec![0, 1], vec![2, 3]]);
     }
 }

@@ -170,6 +170,7 @@ struct FullGraphPayload {
     nodes: Vec<FileNodePayload>,
     edges: Vec<ImpactEdgePayload>,
     total_symbols: usize,
+    cycle_groups: Vec<Vec<FileId>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -635,6 +636,7 @@ fn get_full_graph_cmd(state: State<AppState>) -> Result<FullGraphPayload, String
         .map(|f| to_file_payload(&guard, f))
         .collect();
     let total_symbols = guard.files.iter().map(|f| f.symbols.len()).sum();
+    let cycle_groups = guard.find_cycle_groups();
     let edges = guard
         .imports
         .values()
@@ -649,6 +651,7 @@ fn get_full_graph_cmd(state: State<AppState>) -> Result<FullGraphPayload, String
         nodes,
         edges,
         total_symbols,
+        cycle_groups,
     })
 }
 

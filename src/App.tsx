@@ -43,7 +43,6 @@ import { CodePreview } from './components/CodePreview.tsx';
 import { CommandPalette } from './components/CommandPalette.tsx';
 import { MindMapNode, type MindMapNodeData } from './components/MindMapNode.tsx';
 import { ElkSplineEdge } from './components/ElkSplineEdge.tsx';
-import { layoutFullGraphWithElk } from './utils/elkLayout.ts';
 import type {
   BridgeStatePayload,
   BridgeStatus,
@@ -68,6 +67,25 @@ const NODE_TYPES = { mindmap: MindMapNode };
 const EDGE_TYPES = { spline: ElkSplineEdge };
 const COL_SPACING = 440;
 const NODE_GAP_Y = 36;
+
+const BG_EDGE_STYLE_IDLE = { stroke: 'var(--border-strong)', strokeWidth: 1.2, opacity: 0.26 };
+const BG_EDGE_STYLE_DIM = { stroke: 'var(--border-strong)', strokeWidth: 1.2, opacity: 0.14 };
+const BG_EDGE_STYLE_CYCLE_DIM = { stroke: 'var(--border-strong)', strokeWidth: 1.2, opacity: 0.08 };
+const BG_MARKER = { type: MarkerType.ArrowClosed, width: 11, height: 11, color: 'var(--border-strong)' };
+const OUT_MARKER = { type: MarkerType.ArrowClosed, width: 15, height: 15, color: 'var(--accent)' };
+const IN_MARKER = { type: MarkerType.ArrowClosed, width: 15, height: 15, color: '#38BDF8' };
+const CYCLE_MARKER = { type: MarkerType.ArrowClosed, width: 15, height: 15, color: '#F87171' };
+const OUT_EDGE_STYLE = { stroke: 'var(--accent)', strokeWidth: 2.2, opacity: 1 };
+const IN_EDGE_STYLE = { stroke: '#38BDF8', strokeWidth: 2.2, opacity: 1 };
+const CYCLE_EDGE_STYLE = { stroke: '#F87171', strokeWidth: 2.2, opacity: 1 };
+const FOCUS_LABEL_STYLE = {
+  fill: 'var(--text-primary)',
+  fontSize: 10.5,
+  fontWeight: 600,
+  fontFamily: 'monospace',
+};
+const FOCUS_LABEL_BG_STYLE = { fill: 'var(--bg-elevated)', fillOpacity: 0.95 };
+const FOCUS_LABEL_BG_PADDING: [number, number] = [4, 6];
 
 function estimateNodeHeight(file: FileNodeInfo, isFocus: boolean, showAllSymbols = false): number {
   const shownSyms = showAllSymbols ? file.symbols.length : Math.min(file.symbols.length, isFocus ? 6 : 3);
@@ -171,7 +189,13 @@ function MindMapStudio() {
     fileCount: number;
     edgeCount: number;
     symbolCount: number;
+    cycleGroups: number[][];
+    cycleFileCount: number;
+    orphanCount: number;
+    hubCount: number;
   } | null>(null);
+  const [hideOrphans, setHideOrphans] = useState(false);
+  const [fullGraphLens, setFullGraphLens] = useState<'none' | 'cycles' | 'hubs'>('none');
   const [fullGraphWarningOpen, setFullGraphWarningOpen] = useState(false);
   const [fullGraphLoading, setFullGraphLoading] = useState(false);
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
@@ -293,6 +317,12 @@ function MindMapStudio() {
       // Ignore missing/unreadable files
     }
   }, []);
+
+  useEffect(() => {
+    if (previewOpen && focusId !== null && previewFile?.fileId !== focusId) {
+      void loadPreview(focusId, null);
+    }
+  }, [focusId, loadPreview, previewFile?.fileId, previewOpen]);
 
   const handleSelectSymbol = useCallback(
     (fileId: number, sym: SymbolInfo) => {
@@ -502,6 +532,8 @@ function MindMapStudio() {
       setImpactMode(null);
       setPathMode(null);
       setFullGraphMode(null);
+      setHideOrphans(false);
+      setFullGraphLens('none');
       colRowsRef.current.clear();
       nodeColsRef.current.clear();
       expandedBranchesRef.current.clear();
@@ -591,6 +623,8 @@ function MindMapStudio() {
         expandedBranchesRef.current.clear();
         setPathMode(null);
         setFullGraphMode(null);
+        setHideOrphans(false);
+        setFullGraphLens('none');
 
         const nextNodes: Node<MindMapNodeData>[] = [];
         const targetAlloc = allocPosition(res.target.id, 0);
@@ -653,7 +687,9 @@ function MindMapStudio() {
 
         if (!res || res.nodes.length === 0) {
           setImpactMode(null);
-        setFullGraphMode(null);
+          setFullGraphMode(null);
+          setHideOrphans(false);
+          setFullGraphLens('none');
           setPathMode({ fromId, fromName, toId, toName, hops: 0, notFound: true });
           return;
         }
@@ -663,6 +699,8 @@ function MindMapStudio() {
         expandedBranchesRef.current.clear();
         setImpactMode(null);
         setFullGraphMode(null);
+        setHideOrphans(false);
+        setFullGraphLens('none');
 
         const nextNodes: Node<MindMapNodeData>[] = [];
         res.nodes.forEach((file, idx) => {
@@ -722,7 +760,8 @@ function MindMapStudio() {
       setImpactMode(null);
       setPathMode(null);
 
-      // Topological layered layout + SPLINES obstacle-avoiding routing via ELK.js
+      // Topological layered layout + SPLINES obstacle-avoiding routing via ELK.js (lazy-loaded)
+      const { layoutFullGraphWithElk } = await import('./utils/elkLayout.ts');
       const { positions, edgeSections } = await layoutFullGraphWithElk(
         payload.nodes,
         payload.edges,
@@ -759,10 +798,21 @@ function MindMapStudio() {
 
       setNodes(nextNodes);
       setEdges(nextEdges);
+      const orphanCount = payload.nodes.filter(
+        (f) => f.importCount === 0 && f.usedByCount === 0
+      ).length;
+      const hubCount = payload.nodes.filter((f) => f.usedByCount >= 5).length;
+      const cycleFileCount = payload.cycleGroups.reduce((sum, g) => sum + g.length, 0);
+      setHideOrphans(false);
+      setFullGraphLens('none');
       setFullGraphMode({
         fileCount: payload.nodes.length,
         edgeCount: payload.edges.length,
         symbolCount: payload.totalSymbols,
+        cycleGroups: payload.cycleGroups,
+        cycleFileCount,
+        orphanCount,
+        hubCount,
       });
       setTimeout(() => void fitView({ padding: 0.16, duration: 300 }), 60);
     } catch (err) {
@@ -776,6 +826,8 @@ function MindMapStudio() {
   const openWorkspacePath = useCallback(
     async (folderPath: string, preferredFocusId: number | null = null) => {
       setFullGraphMode(null);
+      setHideOrphans(false);
+      setFullGraphLens('none');
       setIndexing(true);
       setIndexProgress(null);
       setIndexError(null);
@@ -956,98 +1008,140 @@ function MindMapStudio() {
     return set;
   }, [edges, focusId]);
 
+  const cycleSccMap = useMemo(() => {
+    const map = new Map<number, number>();
+    (fullGraphMode?.cycleGroups ?? []).forEach((grp, idx) => {
+      for (const id of grp) map.set(id, idx);
+    });
+    return map;
+  }, [fullGraphMode?.cycleGroups]);
+
+  const styledEdgeCacheRef = useRef<Map<string, { sourceEdge: Edge; modeKey: string; styled: Edge }>>(
+    new Map()
+  );
+
   const styledEdges = useMemo(() => {
-    if (focusId === null) {
-      return edges.map((e) => ({
-        ...e,
-        type: 'spline',
-        animated: false,
-        style: { stroke: 'var(--border-strong)', strokeWidth: 1.2, opacity: 0.26 },
-        data: {
-          ...(e.data as Record<string, unknown> | undefined),
-          isHighlighted: false,
-          showLabel: false,
-        },
-      }));
-    }
-    if (pathMode && !pathMode.notFound) {
-      return edges.map((e) => ({
-        ...e,
-        type: 'spline',
-        animated: true,
-        data: {
-          ...(e.data as Record<string, unknown> | undefined),
-          isHighlighted: true,
-          accentColor: 'var(--accent)',
-          showLabel: true,
-        },
-      }));
-    }
-    const fStr = String(focusId);
-    return edges.map((e) => {
-      const isOut = e.source === fStr;
-      const isIn = e.target === fStr;
-      if (isOut || isIn) {
-        const stroke = isOut ? 'var(--accent)' : '#38BDF8';
-        return {
+    const isCycleLens = Boolean(fullGraphMode && fullGraphLens === 'cycles');
+    const isPathMode = Boolean(pathMode && !pathMode.notFound);
+    const fStr = focusId !== null ? String(focusId) : null;
+    const prevCache = styledEdgeCacheRef.current;
+    const nextCache = new Map<string, { sourceEdge: Edge; modeKey: string; styled: Edge }>();
+
+    const result = edges.map((e) => {
+      let modeKey: string;
+      if (isPathMode) {
+        modeKey = 'path';
+      } else {
+        const srcScc = isCycleLens ? cycleSccMap.get(Number(e.source)) : undefined;
+        const inCycle =
+          isCycleLens && srcScc !== undefined && srcScc === cycleSccMap.get(Number(e.target));
+        const isOut = fStr !== null && e.source === fStr;
+        const isIn = fStr !== null && e.target === fStr;
+
+        if (inCycle) modeKey = 'cycle';
+        else if (isOut) modeKey = 'out';
+        else if (isIn) modeKey = 'in';
+        else if (isCycleLens) modeKey = 'bg-cycle';
+        else if (fStr === null) modeKey = 'bg-idle';
+        else modeKey = 'bg-dim';
+      }
+
+      const cached = prevCache.get(e.id);
+      if (cached && cached.sourceEdge === e && cached.modeKey === modeKey) {
+        nextCache.set(e.id, cached);
+        return cached.styled;
+      }
+
+      const baseData = e.data as Record<string, unknown> | undefined;
+      let styled: Edge;
+      if (modeKey === 'path') {
+        styled = {
+          ...e,
+          type: 'spline',
+          animated: true,
+          data: { ...baseData, isHighlighted: true, accentColor: 'var(--accent)', showLabel: true },
+        };
+      } else if (modeKey === 'cycle' || modeKey === 'out' || modeKey === 'in') {
+        const stroke =
+          modeKey === 'cycle' ? '#F87171' : modeKey === 'out' ? 'var(--accent)' : '#38BDF8';
+        styled = {
           ...e,
           type: 'spline',
           animated: true,
           zIndex: 10,
-          markerEnd: { type: MarkerType.ArrowClosed, width: 15, height: 15, color: stroke },
-          style: { stroke, strokeWidth: 2.2, opacity: 1 },
-          data: {
-            ...(e.data as Record<string, unknown> | undefined),
-            isHighlighted: true,
-            accentColor: stroke,
-            showLabel: true,
-          },
-          labelStyle: {
-            fill: 'var(--text-primary)',
-            fontSize: 10.5,
-            fontWeight: 600,
-            fontFamily: 'monospace',
-          },
-          labelBgStyle: { fill: 'var(--bg-elevated)', fillOpacity: 0.95 },
-          labelBgPadding: [4, 6] as [number, number],
+          markerEnd:
+            modeKey === 'cycle' ? CYCLE_MARKER : modeKey === 'out' ? OUT_MARKER : IN_MARKER,
+          style:
+            modeKey === 'cycle'
+              ? CYCLE_EDGE_STYLE
+              : modeKey === 'out'
+                ? OUT_EDGE_STYLE
+                : IN_EDGE_STYLE,
+          data: { ...baseData, isHighlighted: true, accentColor: stroke, showLabel: true },
+          labelStyle: FOCUS_LABEL_STYLE,
+          labelBgStyle: FOCUS_LABEL_BG_STYLE,
+          labelBgPadding: FOCUS_LABEL_BG_PADDING,
           labelBgBorderRadius: 4,
         };
+      } else {
+        styled = {
+          ...e,
+          type: 'spline',
+          animated: false,
+          zIndex: 0,
+          markerEnd: BG_MARKER,
+          style:
+            modeKey === 'bg-cycle'
+              ? BG_EDGE_STYLE_CYCLE_DIM
+              : modeKey === 'bg-idle'
+                ? BG_EDGE_STYLE_IDLE
+                : BG_EDGE_STYLE_DIM,
+          data: { ...baseData, isHighlighted: false, showLabel: false },
+        };
       }
-      return {
-        ...e,
-        type: 'spline',
-        animated: false,
-        zIndex: 0,
-        markerEnd: { type: MarkerType.ArrowClosed, width: 11, height: 11, color: 'var(--border-strong)' },
-        style: { stroke: 'var(--border-strong)', strokeWidth: 1.2, opacity: 0.14 },
-        data: {
-          ...(e.data as Record<string, unknown> | undefined),
-          isHighlighted: false,
-          showLabel: false,
-        },
-      };
+
+      nextCache.set(e.id, { sourceEdge: e, modeKey, styled });
+      return styled;
     });
-  }, [edges, focusId, pathMode]);
+
+    styledEdgeCacheRef.current = nextCache;
+    return result;
+  }, [cycleSccMap, edges, focusId, fullGraphLens, fullGraphMode, pathMode]);
 
   useEffect(() => {
     setNodes((prev) => {
       let anyChanged = false;
       let focusChanged = false;
+      const lensActive = Boolean(fullGraphMode && fullGraphLens !== 'none');
       const next = prev.map((n) => {
         const fid = Number(n.id);
         const pulse = livePulses[fid];
         const nextFocus = focusId === fid;
         const nextPreview = previewFile?.fileId === fid;
         const nextConnected = focusId !== null && !nextFocus && connectedNodeIds.has(n.id);
-        const nextDimmed = focusId !== null && !nextFocus && !nextConnected;
+        const nextCycle = Boolean(fullGraphMode && fullGraphLens === 'cycles' && cycleSccMap.has(fid));
+        const nextHub = Boolean(fullGraphMode && fullGraphLens === 'hubs' && n.data.file.usedByCount >= 5);
+        const nextHidden = Boolean(
+          fullGraphMode &&
+            hideOrphans &&
+            n.data.file.importCount === 0 &&
+            n.data.file.usedByCount === 0
+        );
+        const lensMatch = nextCycle || nextHub;
+        const nextDimmed = lensActive
+          ? !lensMatch && !nextFocus
+          : focusId !== null && !nextFocus && !nextConnected;
         const nextSeq = trailSeqByFile.get(fid);
         const nextAction = pulse?.action;
         const nextProvider = pulse?.provider;
         const d = n.data;
         if (
+          Boolean(n.hidden) === nextHidden &&
           d.isFocus === nextFocus &&
           d.isPreview === nextPreview &&
           d.isConnected === nextConnected &&
+          d.isCycle === nextCycle &&
+          d.isHub === nextHub &&
           d.isDimmed === nextDimmed &&
           d.trailSeq === nextSeq &&
           d.liveAction === nextAction &&
@@ -1061,11 +1155,14 @@ function MindMapStudio() {
         anyChanged = true;
         return {
           ...n,
+          hidden: nextHidden,
           data: {
             ...d,
             isFocus: nextFocus,
             isPreview: nextPreview,
             isConnected: nextConnected,
+            isCycle: nextCycle,
+            isHub: nextHub,
             isDimmed: nextDimmed,
             trailSeq: nextSeq,
             liveAction: nextAction,
@@ -1076,7 +1173,18 @@ function MindMapStudio() {
       if (!anyChanged) return prev;
       return focusChanged && !fullGraphMode ? rebalanceAllColumns(next) : next;
     });
-  }, [connectedNodeIds, focusId, fullGraphMode, livePulses, previewFile?.fileId, setNodes, trailSeqByFile]);
+  }, [
+    connectedNodeIds,
+    cycleSccMap,
+    focusId,
+    fullGraphLens,
+    fullGraphMode,
+    hideOrphans,
+    livePulses,
+    previewFile?.fileId,
+    setNodes,
+    trailSeqByFile,
+  ]);
 
   // Global keyboard shortcuts: Ctrl+K, Ctrl+\, Alt+Left, Alt+Right
   useEffect(() => {
@@ -1529,6 +1637,61 @@ function MindMapStudio() {
                     {fullGraphMode.fileCount.toLocaleString()} files · {fullGraphMode.edgeCount.toLocaleString()} refs ·{' '}
                     {fullGraphMode.symbolCount.toLocaleString()} objects
                   </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setHideOrphans((v) => !v)}
+                      className="rounded-md border px-2 py-0.5 text-[11px] font-medium transition hover:border-[var(--accent)]"
+                      style={{
+                        background: hideOrphans ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                        borderColor: hideOrphans ? 'var(--accent)' : 'var(--border-subtle)',
+                        color: hideOrphans ? 'var(--accent)' : 'var(--text-secondary)',
+                      }}
+                      title="Hide isolated files with 0 callers and 0 imports"
+                    >
+                      Hide Orphans ({fullGraphMode.orphanCount})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={fullGraphMode.cycleFileCount === 0}
+                      onClick={() =>
+                        setFullGraphLens((prev) => (prev === 'cycles' ? 'none' : 'cycles'))
+                      }
+                      className="rounded-md border px-2 py-0.5 text-[11px] font-medium transition hover:border-[#F87171] disabled:cursor-not-allowed disabled:opacity-45"
+                      style={{
+                        background:
+                          fullGraphLens === 'cycles'
+                            ? 'rgba(248, 113, 113, 0.16)'
+                            : 'var(--bg-elevated)',
+                        borderColor:
+                          fullGraphLens === 'cycles' ? '#F87171' : 'var(--border-subtle)',
+                        color: fullGraphLens === 'cycles' ? '#F87171' : 'var(--text-secondary)',
+                      }}
+                      title="Highlight circular dependency cycles (Tarjan SCC)"
+                    >
+                      Cycles ({fullGraphMode.cycleFileCount})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={fullGraphMode.hubCount === 0}
+                      onClick={() =>
+                        setFullGraphLens((prev) => (prev === 'hubs' ? 'none' : 'hubs'))
+                      }
+                      className="rounded-md border px-2 py-0.5 text-[11px] font-medium transition hover:border-[#FBBF24] disabled:cursor-not-allowed disabled:opacity-45"
+                      style={{
+                        background:
+                          fullGraphLens === 'hubs'
+                            ? 'rgba(251, 191, 36, 0.16)'
+                            : 'var(--bg-elevated)',
+                        borderColor:
+                          fullGraphLens === 'hubs' ? '#FBBF24' : 'var(--border-subtle)',
+                        color: fullGraphLens === 'hubs' ? '#FBBF24' : 'var(--text-secondary)',
+                      }}
+                      title="Highlight high-impact hub files (>= 5 callers)"
+                    >
+                      Hubs ({fullGraphMode.hubCount})
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -1537,6 +1700,8 @@ function MindMapStudio() {
                         void seedFocusCanvas(fallbackId);
                       } else {
                         setFullGraphMode(null);
+                        setHideOrphans(false);
+                        setFullGraphLens('none');
                       }
                     }}
                     className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition hover:border-[var(--accent)]"
@@ -1660,7 +1825,9 @@ function MindMapStudio() {
               onNodeClick={(_ev, node) => {
                 const fid = Number(node.id);
                 setFocusId(fid);
-                void loadPreview(fid, null);
+                if (previewOpen) {
+                  void loadPreview(fid, null);
+                }
               }}
               onNodeDoubleClick={(_ev, node) => {
                 void seedFocusCanvas(Number(node.id));
@@ -1831,7 +1998,7 @@ function MindMapStudio() {
           >
             <Loader2 className="h-7 w-7 animate-spin" style={{ color: 'var(--accent)' }} />
             <div className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Đang tải Full Refs &amp; Objects và tính bố cục...
+              Loading Full Refs &amp; Objects and computing layout…
             </div>
             {workspace && (
               <div className="font-mono-code text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -1861,21 +2028,21 @@ function MindMapStudio() {
               </div>
               <div>
                 <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Tải toàn bộ đồ thị (Full Refs &amp; Objects)?
+                  Load Full Graph (Refs &amp; Objects)?
                 </h2>
                 <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                  Workspace hiện có{' '}
+                  This workspace contains{' '}
                   <strong className="font-mono-code" style={{ color: 'var(--text-primary)' }}>
                     {workspace.fileCount.toLocaleString()} files
                   </strong>{' '}
-                  và{' '}
+                  and{' '}
                   <strong className="font-mono-code" style={{ color: 'var(--text-primary)' }}>
                     {workspace.edgeCount.toLocaleString()} refs
                   </strong>
                   .
                 </p>
                 <p className="mt-1.5 text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                  Hiển thị toàn bộ file, cạnh liên kết và đầy đủ danh sách Object cùng lúc có thể tiêu tốn nhiều RAM/CPU và gây chậm trên repo lớn.
+                  Rendering every file, dependency edge, and symbol simultaneously may use significant RAM/CPU and feel slow on large repositories.
                 </p>
               </div>
             </div>
@@ -1886,7 +2053,7 @@ function MindMapStudio() {
                 className="rounded-lg border px-3.5 py-1.5 text-xs font-medium transition hover:border-[var(--accent)]"
                 style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
               >
-                Hủy
+                Cancel
               </button>
               <button
                 type="button"
@@ -1894,7 +2061,7 @@ function MindMapStudio() {
                 className="rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white transition hover:opacity-90"
                 style={{ background: 'var(--accent)' }}
               >
-                Tiếp tục tải
+                Continue
               </button>
             </div>
           </div>

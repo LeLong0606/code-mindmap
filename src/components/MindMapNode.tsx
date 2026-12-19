@@ -1,5 +1,5 @@
 import { memo, useEffect } from 'react';
-import { Handle, Position, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
+import { Handle, Position, useStore, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { FileNodeInfo, SymbolInfo } from '../types.ts';
 
@@ -8,6 +8,8 @@ export type MindMapNodeData = {
   isFocus: boolean;
   isPreview: boolean;
   showAllSymbols?: boolean;
+  isCycle?: boolean;
+  isHub?: boolean;
   isConnected?: boolean;
   isDimmed?: boolean;
   impactDepth?: number;
@@ -57,12 +59,27 @@ const ACTION_COLORS: Record<string, string> = {
 };
 
 export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & { data: MindMapNodeData }) {
-  const { file, isFocus, isPreview, showAllSymbols, isConnected, isDimmed, impactDepth, trailSeq, liveAction, liveProvider } = data;
+  const {
+    file,
+    isFocus,
+    isPreview,
+    showAllSymbols,
+    isCycle,
+    isHub,
+    isConnected,
+    isDimmed,
+    impactDepth,
+    trailSeq,
+    liveAction,
+    liveProvider,
+  } = data;
   const updateNodeInternals = useUpdateNodeInternals();
+  const isMacroZoom = useStore((s) => s.transform[2] < 0.45);
+  const macroMode = Boolean(showAllSymbols && isMacroZoom);
 
   useEffect(() => {
     updateNodeInternals(id);
-  }, [id, isFocus, showAllSymbols, file.symbols.length, file.usedByCount, file.importCount, updateNodeInternals]);
+  }, [id, isFocus, showAllSymbols, macroMode, file.symbols.length, file.usedByCount, file.importCount, updateNodeInternals]);
   const parts = file.relPath.split('/');
   const fileName = parts.pop() ?? file.relPath;
   const dirPart = parts.join('/') || '.';
@@ -87,18 +104,26 @@ export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & {
         background: isFocus ? 'var(--bg-elevated)' : 'var(--bg-surface)',
         borderColor: actionCol
           ? actionCol
-          : isFocus
-            ? 'var(--accent)'
-            : isConnected
-              ? 'rgba(56, 189, 248, 0.55)'
-              : isPreview
-                ? 'var(--border-strong)'
-                : 'var(--border-subtle)',
-        boxShadow: isFocus
-          ? '0 0 0 2px var(--accent-soft), 0 12px 30px rgba(0, 0, 0, 0.38)'
-          : isConnected
-            ? '0 0 0 1px rgba(56, 189, 248, 0.25), 0 6px 18px rgba(0, 0, 0, 0.26)'
-            : '0 4px 14px rgba(0, 0, 0, 0.2)',
+          : isCycle
+            ? '#F87171'
+            : isHub
+              ? '#FBBF24'
+              : isFocus
+                ? 'var(--accent)'
+                : isConnected
+                  ? 'rgba(56, 189, 248, 0.55)'
+                  : isPreview
+                    ? 'var(--border-strong)'
+                    : 'var(--border-subtle)',
+        boxShadow: isCycle
+          ? '0 0 0 2px rgba(248, 113, 113, 0.28), 0 10px 26px rgba(0, 0, 0, 0.35)'
+          : isHub
+            ? '0 0 0 2px rgba(251, 191, 36, 0.25), 0 10px 26px rgba(0, 0, 0, 0.35)'
+            : isFocus
+              ? '0 0 0 2px var(--accent-soft), 0 12px 30px rgba(0, 0, 0, 0.38)'
+              : isConnected
+                ? '0 0 0 1px rgba(56, 189, 248, 0.25), 0 6px 18px rgba(0, 0, 0, 0.26)'
+                : '0 4px 14px rgba(0, 0, 0, 0.2)',
       }}
     >
       <Handle
@@ -139,8 +164,21 @@ export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & {
         </div>
       )}
 
+      {/* Cycle / Hub badge */}
+      {!liveAction && (isCycle || isHub) && (
+        <div
+          className="font-mono-code absolute -top-2.5 right-2.5 rounded-full px-2 py-0.5 text-[10px] font-bold tracking-wide shadow"
+          style={{
+            background: isCycle ? '#F87171' : '#FBBF24',
+            color: '#111827',
+          }}
+        >
+          {isCycle ? 'CYCLE' : 'HUB'}
+        </div>
+      )}
+
       {/* Impact depth badge (D1 / D2 / D3) */}
-      {!liveAction && impactDepth !== undefined && impactDepth > 0 && (
+      {!liveAction && !isCycle && !isHub && impactDepth !== undefined && impactDepth > 0 && (
         <div
           className="font-mono-code absolute -top-2.5 right-2.5 rounded-full px-2 py-0.5 text-[10px] font-bold shadow"
           style={{
@@ -158,7 +196,7 @@ export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & {
       <div className="px-3.5 py-2.5 pl-4">
         <div className="flex items-center justify-between gap-2">
           <span
-            className="truncate text-[13.5px] font-semibold leading-tight"
+            className={`truncate font-semibold leading-tight ${macroMode ? 'text-[15.5px]' : 'text-[13.5px]'}`}
             style={{ color: 'var(--text-primary)' }}
             title={file.relPath}
           >
@@ -183,86 +221,105 @@ export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & {
           {dirPart}
         </div>
 
-        {/* Symbol pills */}
-        {file.symbols.length > 0 && (
+        {macroMode ? (
           <div
-            className={`nodrag mt-2 flex flex-wrap gap-1 ${
-              showAllSymbols && file.symbols.length > 10 ? 'max-h-[320px] overflow-y-auto pr-1' : ''
-            }`}
+            className="font-mono-code mt-2 flex items-center gap-2 text-[11px]"
+            style={{ color: 'var(--text-secondary)' }}
           >
-            {(showAllSymbols ? file.symbols : file.symbols.slice(0, isFocus ? 6 : 3)).map((sym, idx) => (
-              <button
-                key={`${sym.name}-${sym.lineStart}-${idx}`}
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  data.onSelectSymbol(file.id, sym);
-                }}
-                className="font-mono-code inline-flex max-w-[235px] items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10.5px] transition hover:border-[var(--accent)]"
-                style={{
-                  background: 'var(--bg-pill)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-                title={`${sym.kind} ${sym.name} (L${sym.lineStart}–L${sym.lineEnd})`}
-              >
-                <span style={{ color: 'var(--accent)' }}>{sym.kind}</span>
-                <span className="truncate">{sym.name}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* Branch expand/collapse footer (keeps left/right handles unobstructed) */}
-        {(file.usedByCount > 0 || file.importCount > 0) && (
-          <div
-            className="nodrag mt-2.5 flex items-center justify-between gap-2 border-t pt-1.5"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            {file.usedByCount > 0 ? (
-              <button
-                type="button"
-                aria-label={`Expand ${file.usedByCount} callers for ${fileName}`}
-                title={`Expand ${file.usedByCount} callers (Used by)`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  data.onExpandUsedBy(file.id);
-                }}
-                className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition hover:border-[var(--accent)]"
-                style={{
-                  background: data.usedByExpanded ? 'var(--accent)' : 'var(--bg-pill)',
-                  borderColor: data.usedByExpanded ? 'var(--accent)' : 'var(--border-subtle)',
-                  color: data.usedByExpanded ? '#fff' : 'var(--text-secondary)',
-                }}
-              >
-                <ChevronLeft className="h-3 w-3" />
-                <span>{file.usedByCount} callers</span>
-              </button>
-            ) : (
-              <span />
-            )}
-
-            {file.importCount > 0 && (
-              <button
-                type="button"
-                aria-label={`Expand ${file.importCount} imports for ${fileName}`}
-                title={`Expand ${file.importCount} imports`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  data.onExpandImports(file.id);
-                }}
-                className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition hover:border-[var(--accent)]"
-                style={{
-                  background: data.importsExpanded ? 'var(--accent)' : 'var(--bg-pill)',
-                  borderColor: data.importsExpanded ? 'var(--accent)' : 'var(--border-subtle)',
-                  color: data.importsExpanded ? '#fff' : 'var(--text-secondary)',
-                }}
-              >
-                <span>{file.importCount} imports</span>
-                <ChevronRight className="h-3 w-3" />
-              </button>
+            <span>{file.usedByCount} callers</span>
+            <span style={{ color: 'var(--text-muted)' }}>·</span>
+            <span>{file.importCount} imports</span>
+            {file.symbols.length > 0 && (
+              <>
+                <span style={{ color: 'var(--text-muted)' }}>·</span>
+                <span>{file.symbols.length} objects</span>
+              </>
             )}
           </div>
+        ) : (
+          <>
+            {/* Symbol pills */}
+            {file.symbols.length > 0 && (
+              <div
+                className={`nodrag mt-2 flex flex-wrap gap-1 ${
+                  showAllSymbols && file.symbols.length > 10 ? 'max-h-[320px] overflow-y-auto pr-1' : ''
+                }`}
+              >
+                {(showAllSymbols ? file.symbols : file.symbols.slice(0, isFocus ? 6 : 3)).map((sym, idx) => (
+                  <button
+                    key={`${sym.name}-${sym.lineStart}-${idx}`}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      data.onSelectSymbol(file.id, sym);
+                    }}
+                    className="font-mono-code inline-flex max-w-[235px] items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10.5px] transition hover:border-[var(--accent)]"
+                    style={{
+                      background: 'var(--bg-pill)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }}
+                    title={`${sym.kind} ${sym.name} (L${sym.lineStart}–L${sym.lineEnd})`}
+                  >
+                    <span style={{ color: 'var(--accent)' }}>{sym.kind}</span>
+                    <span className="truncate">{sym.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Branch expand/collapse footer (keeps left/right handles unobstructed) */}
+            {(file.usedByCount > 0 || file.importCount > 0) && (
+              <div
+                className="nodrag mt-2.5 flex items-center justify-between gap-2 border-t pt-1.5"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                {file.usedByCount > 0 ? (
+                  <button
+                    type="button"
+                    aria-label={`Expand ${file.usedByCount} callers for ${fileName}`}
+                    title={`Expand ${file.usedByCount} callers (Used by)`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      data.onExpandUsedBy(file.id);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition hover:border-[var(--accent)]"
+                    style={{
+                      background: data.usedByExpanded ? 'var(--accent)' : 'var(--bg-pill)',
+                      borderColor: data.usedByExpanded ? 'var(--accent)' : 'var(--border-subtle)',
+                      color: data.usedByExpanded ? '#fff' : 'var(--text-secondary)',
+                    }}
+                  >
+                    <ChevronLeft className="h-3 w-3" />
+                    <span>{file.usedByCount} callers</span>
+                  </button>
+                ) : (
+                  <span />
+                )}
+
+                {file.importCount > 0 && (
+                  <button
+                    type="button"
+                    aria-label={`Expand ${file.importCount} imports for ${fileName}`}
+                    title={`Expand ${file.importCount} imports`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      data.onExpandImports(file.id);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition hover:border-[var(--accent)]"
+                    style={{
+                      background: data.importsExpanded ? 'var(--accent)' : 'var(--bg-pill)',
+                      borderColor: data.importsExpanded ? 'var(--accent)' : 'var(--border-subtle)',
+                      color: data.importsExpanded ? '#fff' : 'var(--text-secondary)',
+                    }}
+                  >
+                    <span>{file.importCount} imports</span>
+                    <ChevronRight className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

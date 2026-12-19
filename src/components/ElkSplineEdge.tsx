@@ -24,9 +24,12 @@ function buildElkSplinePath(
   const sec = sections[0];
   if (!sec) return null;
 
-  const startDrift = Math.hypot(sourceX - sec.startPoint.x, sourceY - sec.startPoint.y);
-  const endDrift = Math.hypot(targetX - sec.endPoint.x, targetY - sec.endPoint.y);
-  if (startDrift > 80 || endDrift > 80) {
+  // Preserve ELK spline during Semantic Zoom vertical handle shifts; fall back on horizontal/far drags.
+  const dxStart = Math.abs(sourceX - sec.startPoint.x);
+  const dyStart = Math.abs(sourceY - sec.startPoint.y);
+  const dxEnd = Math.abs(targetX - sec.endPoint.x);
+  const dyEnd = Math.abs(targetY - sec.endPoint.y);
+  if (dxStart > 48 || dxEnd > 48 || dyStart > 260 || dyEnd > 260) {
     return null;
   }
 
