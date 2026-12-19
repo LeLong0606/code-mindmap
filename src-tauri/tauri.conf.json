@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Code MindMap",
+  "version": "0.2.0",
+  "identifier": "dev.codemindmap.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Code MindMap",
+        "width": 1440,
+        "height": 880,
+        "minWidth": 960,
+        "minHeight": 600,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "createUpdaterArtifacts": true,
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBFOUE4QUQ2MzNENjUzQkUKUldTK1U5WXoxb3FhRHQ0dDVnd09QM3N2VmVTOG8xb3B2emlUOXhtNUtXTm51SEwyMGg4K0tQaGkK",
+      "endpoints": [
+        "https://github.com/LeLong0606/code-mindmap/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

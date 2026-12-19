@@ -1,0 +1,215 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root {
+  --bg-canvas: #181817;
+  --bg-surface: #212120;
+  --bg-elevated: #2a2a28;
+  --bg-pill: #262624;
+  --bg-pill-hover: #343430;
+  --border-subtle: #383834;
+  --border-strong: #4a4a44;
+  --text-primary: #ecece8;
+  --text-secondary: #c9c8c3;
+  --text-muted: #8e8d88;
+  --accent: #d97757;
+  --accent-soft: rgba(217, 119, 87, 0.16);
+  --grid-dot: #2d2d2a;
+}
+
+html.light {
+  --bg-canvas: #faf9f5;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f3f1ea;
+  --bg-pill: #f3f1ea;
+  --bg-pill-hover: #e7e4da;
+  --border-subtle: #e3e0d6;
+  --border-strong: #cfc9ba;
+  --text-primary: #1f1e1d;
+  --text-secondary: #4d4b47;
+  --text-muted: #807d76;
+  --accent: #c96442;
+  --accent-soft: rgba(201, 100, 66, 0.13);
+  --grid-dot: #e2dfd5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-code {
+  font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
+}
+
+@keyframes pulseRing {
+  0% {
+    box-shadow: 0 0 0 0 rgba(217, 119, 87, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 12px rgba(217, 119, 87, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(217, 119, 87, 0);
+  }
+}
+
+.node-pulse-active {
+  animation: pulseRing 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes nodeEnter {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.node-enter {
+  animation: nodeEnter 180ms ease-out both;
+}
+
+@keyframes crudPulseGreen {
+  0% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.65); }
+  70% { box-shadow: 0 0 0 14px rgba(74, 222, 128, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0); }
+}
+
+@keyframes crudPulseAmber {
+  0% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.65); }
+  70% { box-shadow: 0 0 0 14px rgba(251, 191, 36, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }
+}
+
+@keyframes crudPulseRed {
+  0% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.65); }
+  70% { box-shadow: 0 0 0 14px rgba(248, 113, 113, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0); }
+}
+
+@keyframes crudPulseCyan {
+  0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.55); }
+  70% { box-shadow: 0 0 0 12px rgba(56, 189, 248, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+}
+
+.node-crud-create {
+  animation: crudPulseGreen 1.3s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.node-crud-edit {
+  animation: crudPulseAmber 1.3s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.node-crud-delete {
+  animation: crudPulseRed 1.3s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.node-crud-read {
+  animation: crudPulseCyan 1.3s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.react-flow__edge-path {
+  transition: stroke 180ms ease, stroke-width 180ms ease, opacity 180ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .node-enter,
+  .node-pulse-active,
+  .node-crud-create,
+  .node-crud-edit,
+  .node-crud-delete,
+  .node-crud-read {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+.react-flow__controls {
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 10px !important;
+  overflow: hidden;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25) !important;
+}
+
+.react-flow__controls-button {
+  background: var(--bg-surface) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+  color: var(--text-secondary) !important;
+  fill: var(--text-secondary) !important;
+}
+
+.react-flow__controls-button:hover {
+  background: var(--bg-pill-hover) !important;
+}
+
+.react-flow__minimap {
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 10px !important;
+}
+
+.shiki-code pre {
+  margin: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+  font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace !important;
+  font-size: 12.5px !important;
+  line-height: 1.55 !important;
+}
+
+.shiki-code .line {
+  display: inline-block;
+  width: 100%;
+  padding: 0 10px;
+  border-radius: 3px;
+}
+
+.shiki-code .line.highlighted-line {
+  background: var(--accent-soft);
+  border-left: 2px solid var(--accent);
+}
+
+/* Sleek Claude-themed thin scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}

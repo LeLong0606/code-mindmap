@@ -1,0 +1,25 @@
+# Node / Vite
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Rust / Tauri
+target/
+/target
+src-tauri/target/
+
+# .NET sidecar build outputs
+tools/**/bin/
+tools/**/obj/
+
+# Secrets & keys
+.env
+.env.*
+*.key
+*.pem
+.tauri/
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log
