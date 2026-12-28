@@ -2,6 +2,9 @@
 name = "code-mindmap"
 version = "0.2.0"
 edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/LeLong0606/code-mindmap"
+description = "Local-first code architecture mindmap, dependency matrix, and live neural telemetry explorer"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -31,3 +34,10 @@ tree-sitter-php = "0.23"
 tree-sitter-c = "0.23"
 tree-sitter-cpp = "0.23"
 tree-sitter-go = "0.23"
+rusqlite = { version = "0.32", features = ["bundled"] }
+petgraph = "0.6"
+encoding_rs = "0.8"
+quick-xml = "0.37"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+base64 = "0.22"
+nucleo-matcher = "0.3"

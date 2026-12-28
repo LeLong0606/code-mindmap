@@ -17,32 +17,70 @@ import { listen } from '@tauri-apps/api/event';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import {
+  Activity,
   AlertTriangle,
+  Bot,
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Download,
+  Copy,
   Eraser,
+  FileDown,
   FolderOpen,
   GitFork,
+  Grid3X3,
   Loader2,
   Maximize2,
   Moon,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
-  Radio,
   RefreshCw,
   Route,
   Search,
   Settings,
   Sun,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
 import { CodePreview } from './components/CodePreview.tsx';
 import { CommandPalette } from './components/CommandPalette.tsx';
+import { DsmMatrixView } from './components/DsmMatrixView.tsx';
+import { FileTreeSidebar } from './components/FileTreeSidebar.tsx';
+import { FlowHudBar } from './components/FlowHudBar.tsx';
+import { HealthAuditDrawer } from './components/HealthAuditDrawer.tsx';
+import { LicenseModal } from './components/LicenseModal.tsx';
+import { MacroGraphCanvas } from './components/MacroGraphCanvas.tsx';
 import { MindMapNode, type MindMapNodeData } from './components/MindMapNode.tsx';
+import { NeuralFlowCanvas } from './components/NeuralFlowCanvas.tsx';
 import { ElkSplineEdge } from './components/ElkSplineEdge.tsx';
+import { StudioStatusBar } from './components/StudioStatusBar.tsx';
+import { TelemetryDock } from './components/TelemetryDock.tsx';
+import {
+  buildAiContextPack,
+  buildGraphMarkdown,
+  defaultMarkdownFilename,
+} from './utils/exportMarkdown.ts';
+import { layoutLargeFullGraph, shouldUseFastFullGraphLayout } from './utils/fullGraphLayout.ts';
+import { enforceMicroNodeCap, MAX_MICRO_NODES } from './utils/microGuard.ts';
+import {
+  appendFlowLog,
+  computeFlowHudStats,
+  computeModuleLoads,
+  liveEventToLogEntry,
+  resolveNextViewModeAfterSearch,
+  selectTopFileInFolder,
+  shouldFetchFlowImpact,
+  type FlowLogEntry,
+  type FlowMode,
+  type LivePulseEntry,
+  type StudioViewMode,
+} from './utils/neuralFlowEngine.ts';
+import { layoutVerticalHubSpine, selectHighSignalSubset } from './utils/neuralFlowLayout.ts';
 import type {
   BridgeStatePayload,
   BridgeStatus,
@@ -52,6 +90,7 @@ import type {
   GraphEnrichedPayload,
   ImpactPayload,
   IndexProgressPayload,
+  LicenseStatusPayload,
   LiveEventWithId,
   NodeNeighborsPayload,
   RoslynStatusPayload,
@@ -60,6 +99,8 @@ import type {
   SymbolInfo,
   SymbolRefPayload,
   TrailStep,
+  WorkspaceHealthPayload,
+  WorkspaceReindexRequiredPayload,
   WorkspaceSummary,
 } from './types.ts';
 
@@ -149,6 +190,10 @@ function MindMapStudio() {
   const { setCenter, fitView } = useReactFlow();
   const [themeMode, setThemeMode] = useState<'dark' | 'light'>('dark');
   const [workspace, setWorkspace] = useState<WorkspaceSummary | null>(null);
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+  const workspaceRequestSeqRef = useRef(0);
+  const [graphRefreshToken, setGraphRefreshToken] = useState(0);
   const [recentFolders, setRecentFolders] = useState<string[]>([]);
   const [indexing, setIndexing] = useState(false);
   const [indexProgress, setIndexProgress] = useState<IndexProgressPayload | null>(null);
@@ -156,12 +201,16 @@ function MindMapStudio() {
   const [roslynStatus, setRoslynStatus] = useState<RoslynStatusPayload | null>(null);
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<MindMapNodeData>>([]);
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const colRowsRef = useRef<Map<number, number>>(new Map());
   const nodeColsRef = useRef<Map<number, number>>(new Map());
 
   const [focusId, setFocusId] = useState<number | null>(null);
   const [previewFile, setPreviewFile] = useState<FileContentPayload | null>(null);
+  const previewFileRef = useRef(previewFile);
+  previewFileRef.current = previewFile;
   const [highlightRange, setHighlightRange] = useState<[number, number] | null>(null);
   const [activeSymbol, setActiveSymbol] = useState<string | null>(null);
   const [symbolRefs, setSymbolRefs] = useState<SymbolRefPayload[]>([]);
@@ -194,6 +243,8 @@ function MindMapStudio() {
     orphanCount: number;
     hubCount: number;
   } | null>(null);
+  const fullGraphModeRef = useRef(fullGraphMode);
+  fullGraphModeRef.current = fullGraphMode;
   const [hideOrphans, setHideOrphans] = useState(false);
   const [fullGraphLens, setFullGraphLens] = useState<'none' | 'cycles' | 'hubs'>('none');
   const [fullGraphWarningOpen, setFullGraphWarningOpen] = useState(false);
@@ -210,6 +261,52 @@ function MindMapStudio() {
   });
   const [bridgeMetaPath, setBridgeMetaPath] = useState('');
   const [bridgeOpen, setBridgeOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<StudioViewMode>('micro');
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const [flowMode, setFlowMode] = useState<FlowMode>('overview');
+  const [flowGraphData, setFlowGraphData] = useState<FullGraphPayload | null>(null);
+  const [flowImpactPayload, setFlowImpactPayload] = useState<ImpactPayload | null>(null);
+  const [flowLogs, setFlowLogs] = useState<FlowLogEntry[]>([]);
+  const [flowDockOpen, setFlowDockOpen] = useState(true);
+  const [flowFitNonce, setFlowFitNonce] = useState(0);
+  const [flowPulseTs, setFlowPulseTs] = useState<Record<number, number>>({});
+  const [treeOpen, setTreeOpen] = useState(true);
+  const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
+  const [licenseStatus, setLicenseStatus] = useState<LicenseStatusPayload | null>(null);
+  const [licenseModalOpen, setLicenseModalOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [healthData, setHealthData] = useState<WorkspaceHealthPayload | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [analyzeMenuOpen, setAnalyzeMenuOpen] = useState(false);
+  const analyzeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportFeedback, setExportFeedback] = useState<'saved' | 'copied' | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportFeedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen && !analyzeMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      const t = ev.target as globalThis.Node;
+      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(t)) {
+        setExportMenuOpen(false);
+      }
+      if (analyzeMenuOpen && analyzeMenuRef.current && !analyzeMenuRef.current.contains(t)) {
+        setAnalyzeMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [analyzeMenuOpen, exportMenuOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (exportFeedbackTimerRef.current !== null) {
+        window.clearTimeout(exportFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   const [trail, setTrail] = useState<TrailStep[]>([]);
   const [activeTrailIdx, setActiveTrailIdx] = useState<number | null>(null);
@@ -225,6 +322,15 @@ function MindMapStudio() {
   focusIdRef.current = focusId;
 
   const pulseTimersRef = useRef<Record<number, number>>({});
+  const reindexTimerRef = useRef<number | null>(null);
+  const debouncedChangedPathsRef = useRef<Set<string>>(new Set());
+  const pendingChangedPathsRef = useRef<Set<string>>(new Set());
+  const openingWorkspaceRootRef = useRef<string | null>(null);
+  const pendingOpeningChangedPathsRef = useRef<Set<string>>(new Set());
+  const reindexInProgressRef = useRef(false);
+  const refreshWorkspaceAfterChangesRef = useRef<(paths: string[]) => Promise<void>>(
+    async () => {}
+  );
 
   // Persist focusId across refresh
   useEffect(() => {
@@ -308,15 +414,24 @@ function MindMapStudio() {
     };
   }, [setNodes]);
 
-  const loadPreview = useCallback(async (fileId: number, range: [number, number] | null = null) => {
-    try {
-      const content = await invoke<FileContentPayload>('read_file_content', { fileId });
-      setPreviewFile(content);
-      setHighlightRange(range);
-    } catch {
-      // Ignore missing/unreadable files
-    }
-  }, []);
+  const loadPreview = useCallback(
+    async (
+      fileId: number,
+      range: [number, number] | null = null,
+      requestId?: number
+    ) => {
+      const activeRequestId = requestId ?? workspaceRequestSeqRef.current;
+      try {
+        const content = await invoke<FileContentPayload>('read_file_content', { fileId });
+        if (activeRequestId !== workspaceRequestSeqRef.current) return;
+        setPreviewFile(content);
+        setHighlightRange(range);
+      } catch {
+        // Ignore missing/unreadable files
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (previewOpen && focusId !== null && previewFile?.fileId !== focusId) {
@@ -528,7 +643,9 @@ function MindMapStudio() {
 
   // Seed canvas with a focus file + its immediate UsedBy & Imports
   const seedFocusCanvas = useCallback(
-    async (fileId: number, range: [number, number] | null = null) => {
+    async (fileId: number, range: [number, number] | null = null, requestId?: number) => {
+      const activeRequestId = requestId ?? workspaceRequestSeqRef.current;
+      if (activeRequestId !== workspaceRequestSeqRef.current) return;
       setImpactMode(null);
       setPathMode(null);
       setFullGraphMode(null);
@@ -538,6 +655,7 @@ function MindMapStudio() {
       nodeColsRef.current.clear();
       expandedBranchesRef.current.clear();
       const res = await invoke<NodeNeighborsPayload>('get_node_neighbors', { fileId });
+      if (activeRequestId !== workspaceRequestSeqRef.current) return;
 
       const initialNodes: Node<MindMapNodeData>[] = [];
       const initialEdges: Edge[] = [];
@@ -603,8 +721,12 @@ function MindMapStudio() {
       setNodes(positioned);
       setEdges(initialEdges);
       setFocusId(fileId);
-      void loadPreview(fileId, range);
-      setTimeout(() => void fitView({ padding: 0.22, duration: 380 }), 50);
+      void loadPreview(fileId, range, activeRequestId);
+      setTimeout(() => {
+        if (activeRequestId === workspaceRequestSeqRef.current) {
+          void fitView({ padding: 0.22, duration: 380 });
+        }
+      }, 50);
     },
     [allocPosition, fitView, loadPreview, makeFlowNode, setEdges, setNodes]
   );
@@ -745,35 +867,56 @@ function MindMapStudio() {
   );
 
   // Full Graph (all files, all Refs, and full Objects inside each file node)
-  const loadFullGraph = useCallback(async () => {
-    setFullGraphWarningOpen(false);
-    setFullGraphLoading(true);
-    try {
+  const loadFullGraph = useCallback(
+    async (
+      preferredFocusId: number | null = focusId,
+      preferredPreviewFileId: number | null = previewFile?.fileId ?? null,
+      requestId?: number
+    ) => {
+      const activeRequestId = requestId ?? workspaceRequestSeqRef.current;
+      if (activeRequestId !== workspaceRequestSeqRef.current) return;
+      const targetFocusId = preferredFocusId;
+      setFullGraphWarningOpen(false);
+      setViewMode('micro');
+      setFullGraphLoading(true);
+      try {
       // Yield a paint frame so the loading overlay renders before heavy layout/DOM mount
       await new Promise<void>((resolve) => {
         requestAnimationFrame(() => setTimeout(resolve, 20));
       });
+      if (activeRequestId !== workspaceRequestSeqRef.current) return;
       const payload = await invoke<FullGraphPayload>('get_full_graph_cmd');
+      if (activeRequestId !== workspaceRequestSeqRef.current) return;
       colRowsRef.current.clear();
       nodeColsRef.current.clear();
       expandedBranchesRef.current.clear();
       setImpactMode(null);
       setPathMode(null);
 
-      // Topological layered layout + SPLINES obstacle-avoiding routing via ELK.js (lazy-loaded)
+      // Use ELK for smaller graphs; the large-graph layout avoids expensive all-edge routing.
       const { layoutFullGraphWithElk } = await import('./utils/elkLayout.ts');
-      const { positions, edgeSections } = await layoutFullGraphWithElk(
-        payload.nodes,
-        payload.edges,
-        (f) => estimateNodeHeight(f, f.id === focusId, true)
-      );
+      const useFastLayout = shouldUseFastFullGraphLayout(payload.nodes, payload.edges);
+      const layout = useFastLayout
+        ? layoutLargeFullGraph(
+            payload.nodes,
+            payload.edges,
+            (f) => estimateNodeHeight(f, f.id === targetFocusId, true),
+            targetFocusId
+          )
+        : await layoutFullGraphWithElk(
+            payload.nodes,
+            payload.edges,
+            (f) => estimateNodeHeight(f, f.id === targetFocusId, true)
+          );
+      if (activeRequestId !== workspaceRequestSeqRef.current) return;
+      const { positions, edgeSections } = layout;
 
       const validIds = new Set(payload.nodes.map((f) => f.id));
 
       const nextNodes: Node<MindMapNodeData>[] = payload.nodes.map((f) => {
         const pos = positions.get(String(f.id)) ?? { x: 0, y: 0 };
-        const node = makeFlowNode(f, pos, f.id === focusId, true);
-        node.data.isPreview = f.id === previewFile?.fileId;
+        const node = makeFlowNode(f, pos, f.id === targetFocusId, true);
+        node.data.isPreview = f.id === preferredPreviewFileId;
         return node;
       });
 
@@ -790,7 +933,10 @@ function MindMapStudio() {
             animated: false,
             markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14 },
             style: { stroke: 'var(--border-strong)', strokeWidth: 1.3 },
-            data: { elkSections: edgeSections.get(edgeId) },
+            data: {
+              elkSections: edgeSections.get(edgeId),
+              showLabelAtZoom: useFastLayout,
+            },
             labelStyle: { fill: 'var(--text-muted)', fontSize: 10, fontFamily: 'monospace' },
             labelBgStyle: { fill: 'var(--bg-canvas)', fillOpacity: 0.9 },
           };
@@ -814,37 +960,81 @@ function MindMapStudio() {
         orphanCount,
         hubCount,
       });
-      setTimeout(() => void fitView({ padding: 0.16, duration: 300 }), 60);
-    } catch (err) {
-      setIndexError(err instanceof Error ? err.message : String(err));
+      setTimeout(() => {
+        if (activeRequestId === workspaceRequestSeqRef.current) {
+          void fitView({ padding: 0.16, duration: 300 });
+        }
+      }, 60);
+      } catch (err) {
+        if (activeRequestId === workspaceRequestSeqRef.current) {
+          setIndexError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (activeRequestId === workspaceRequestSeqRef.current) {
+          setFullGraphLoading(false);
+        }
+      }
+    },
+    [fitView, focusId, makeFlowNode, previewFile?.fileId, setEdges, setNodes]
+  );
+
+  const refreshHealth = useCallback(async () => {
+    setHealthLoading(true);
+    try {
+      const res = await invoke<WorkspaceHealthPayload>('get_workspace_health_cmd');
+      setHealthData(res);
+    } catch {
+      setHealthData(null);
     } finally {
-      setFullGraphLoading(false);
+      setHealthLoading(false);
     }
-  }, [fitView, focusId, makeFlowNode, previewFile?.fileId, setEdges, setNodes]);
+  }, []);
 
   // Open & index workspace
   const openWorkspacePath = useCallback(
     async (folderPath: string, preferredFocusId: number | null = null) => {
+      const requestId = ++workspaceRequestSeqRef.current;
+      openingWorkspaceRootRef.current = folderPath;
+      pendingOpeningChangedPathsRef.current.clear();
+      pendingChangedPathsRef.current.clear();
+      debouncedChangedPathsRef.current.clear();
+      if (reindexTimerRef.current !== null) {
+        window.clearTimeout(reindexTimerRef.current);
+        reindexTimerRef.current = null;
+      }
+      let opened = false;
       setFullGraphMode(null);
+      setFullGraphLoading(false);
       setHideOrphans(false);
       setFullGraphLens('none');
+      setHealthData(null);
       setIndexing(true);
       setIndexProgress(null);
       setIndexError(null);
       try {
         const summary = await invoke<WorkspaceSummary>('index_workspace_cmd', { path: folderPath });
+        if (requestId !== workspaceRequestSeqRef.current) return;
+        workspaceRef.current = summary;
         setWorkspace(summary);
+        opened = true;
         localStorage.setItem('cm.lastWorkspace', folderPath);
         setTrail([]);
         setActiveTrailIdx(null);
         nextSeqRef.current = 1;
+        setSelectedFolderPath(null);
+        setFlowGraphData(null);
+        setFlowImpactPayload(null);
+        setFlowLogs([]);
+        setViewMode('micro');
+        void invoke<LicenseStatusPayload>('get_license_status_cmd').then(setLicenseStatus);
         void invoke<string[]>('get_recent_folders').then(setRecentFolders);
+        void refreshHealth();
         const targetFocus =
           preferredFocusId !== null && preferredFocusId < summary.fileCount
             ? preferredFocusId
             : summary.initialFocusId;
         if (targetFocus !== null) {
-          await seedFocusCanvas(targetFocus);
+          await seedFocusCanvas(targetFocus, null, requestId);
         } else {
           setNodes([]);
           setEdges([]);
@@ -852,13 +1042,156 @@ function MindMapStudio() {
           setPreviewFile(null);
         }
       } catch (err) {
-        setIndexError(err instanceof Error ? err.message : String(err));
+        if (requestId === workspaceRequestSeqRef.current) {
+          setIndexError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setIndexing(false);
-        setIndexProgress(null);
+        if (requestId === workspaceRequestSeqRef.current) {
+          setIndexing(false);
+          setIndexProgress(null);
+          openingWorkspaceRootRef.current = null;
+          if (opened && pendingOpeningChangedPathsRef.current.size > 0) {
+            const changedPaths = [...pendingOpeningChangedPathsRef.current];
+            pendingOpeningChangedPathsRef.current.clear();
+            window.setTimeout(() => {
+              void refreshWorkspaceAfterChangesRef.current(changedPaths);
+            }, 0);
+          }
+        }
       }
     },
-    [seedFocusCanvas, setEdges, setNodes]
+    [refreshHealth, seedFocusCanvas, setEdges, setNodes]
+  );
+
+  const refreshWorkspaceAfterChanges = useCallback(
+    async (changedPaths: string[]) => {
+      if (reindexInProgressRef.current) {
+        changedPaths.forEach((path) => pendingChangedPathsRef.current.add(path));
+        return;
+      }
+      const currentWorkspace = workspaceRef.current;
+      if (!currentWorkspace || changedPaths.length === 0) return;
+
+      reindexInProgressRef.current = true;
+      const requestId = ++workspaceRequestSeqRef.current;
+      const currentFocusPath = nodesRef.current.find(
+        (node) => node.id === String(focusIdRef.current)
+      )?.data.file.relPath;
+      const currentPreviewPath = previewFileRef.current?.relPath;
+      const currentMode = viewModeRef.current;
+      const wasFullGraph = fullGraphModeRef.current !== null;
+      setIndexing(true);
+      setIndexError(null);
+      try {
+        const summary = await invoke<WorkspaceSummary>('refresh_workspace_cmd', {
+          path: currentWorkspace.root,
+          changedPaths: [...new Set(changedPaths)],
+        });
+        if (requestId !== workspaceRequestSeqRef.current) return;
+        workspaceRef.current = summary;
+        setWorkspace(summary);
+        setGraphRefreshToken((token) => token + 1);
+        setTrail([]);
+        setActiveTrailIdx(null);
+
+        const resolvedFocusId = currentFocusPath
+          ? await invoke<number | null>('get_file_id_by_path_cmd', { relPath: currentFocusPath })
+          : null;
+        const targetFocusId = resolvedFocusId ?? summary.initialFocusId;
+        const resolvedPreviewId = currentPreviewPath
+          ? await invoke<number | null>('get_file_id_by_path_cmd', { relPath: currentPreviewPath })
+          : null;
+        if (requestId !== workspaceRequestSeqRef.current) return;
+        if (resolvedPreviewId !== null) {
+          await loadPreview(resolvedPreviewId, null, requestId);
+        } else if (currentPreviewPath) {
+          setPreviewFile(null);
+          setPreviewOpen(false);
+        }
+        if (requestId !== workspaceRequestSeqRef.current) return;
+
+        if (currentMode !== 'micro') {
+          setFocusId(targetFocusId);
+          void refreshHealth();
+          return;
+        }
+        if (targetFocusId === null) {
+          setNodes([]);
+          setEdges([]);
+          setFocusId(null);
+          setPreviewFile(null);
+          setFullGraphMode(null);
+        } else if (wasFullGraph) {
+          setFocusId(targetFocusId);
+          await loadFullGraph(targetFocusId, resolvedPreviewId, requestId);
+        } else {
+          await seedFocusCanvas(targetFocusId, null, requestId);
+        }
+        void refreshHealth();
+      } catch (err) {
+        if (requestId === workspaceRequestSeqRef.current) {
+          setIndexError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (requestId === workspaceRequestSeqRef.current) setIndexing(false);
+        reindexInProgressRef.current = false;
+        if (pendingChangedPathsRef.current.size > 0) {
+          const pendingPaths = [...pendingChangedPathsRef.current];
+          pendingChangedPathsRef.current.clear();
+          window.setTimeout(() => {
+            void refreshWorkspaceAfterChangesRef.current(pendingPaths);
+          }, 0);
+        }
+      }
+    },
+    [loadFullGraph, loadPreview, refreshHealth, seedFocusCanvas, setEdges, setNodes]
+  );
+  refreshWorkspaceAfterChangesRef.current = refreshWorkspaceAfterChanges;
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<WorkspaceReindexRequiredPayload>(
+      'workspace-reindex-required',
+      (event) => {
+        const openingRoot = openingWorkspaceRootRef.current;
+        if (openingRoot) {
+          if (openingRoot === event.payload.root) {
+            pendingOpeningChangedPathsRef.current.add(event.payload.changedPath);
+          }
+          return;
+        }
+        const activeRoot = workspaceRef.current?.root;
+        if (!activeRoot || event.payload.root !== activeRoot) return;
+        debouncedChangedPathsRef.current.add(event.payload.changedPath);
+        if (reindexTimerRef.current !== null) {
+          window.clearTimeout(reindexTimerRef.current);
+        }
+        reindexTimerRef.current = window.setTimeout(() => {
+          reindexTimerRef.current = null;
+          const paths = [...debouncedChangedPathsRef.current];
+          debouncedChangedPathsRef.current.clear();
+          void refreshWorkspaceAfterChangesRef.current(paths);
+        }, 220);
+      }
+    ).then((dispose) => {
+      unlisten = dispose;
+    });
+    return () => {
+      unlisten?.();
+      if (reindexTimerRef.current !== null) {
+        window.clearTimeout(reindexTimerRef.current);
+        reindexTimerRef.current = null;
+      }
+      debouncedChangedPathsRef.current.clear();
+    };
+  }, [workspace?.root]);
+
+  const handleDrillDownFile = useCallback(
+    (fid: number) => {
+      setViewMode('micro');
+      void seedFocusCanvas(fid);
+    },
+    [seedFocusCanvas]
   );
 
   // Auto-restore last workspace when user refreshes (F5 / Ctrl+R)
@@ -881,6 +1214,107 @@ function MindMapStudio() {
     }
   }, [openWorkspacePath]);
 
+  const showExportFeedback = useCallback((kind: 'saved' | 'copied') => {
+    setExportFeedback(kind);
+    if (exportFeedbackTimerRef.current !== null) {
+      window.clearTimeout(exportFeedbackTimerRef.current);
+    }
+    exportFeedbackTimerRef.current = window.setTimeout(() => {
+      setExportFeedback(null);
+      exportFeedbackTimerRef.current = null;
+    }, 2000);
+  }, []);
+
+  const buildCurrentMarkdownExport = useCallback(() => {
+    const wsPath = workspace?.root ?? 'workspace';
+    let viewMode = 'Focus';
+    let modeSlug = 'focus';
+    const filters: string[] = [];
+
+    if (fullGraphMode) {
+      viewMode = 'Full Graph';
+      modeSlug = 'full-graph';
+      if (hideOrphans) filters.push('Hide Orphans');
+      if (fullGraphLens === 'cycles') filters.push('Lens: Cycles');
+      if (fullGraphLens === 'hubs') filters.push('Lens: Hubs');
+    } else if (impactMode) {
+      viewMode = `Impact (${impactMode.targetName}, depth ${impactMode.depth})`;
+      modeSlug = 'impact';
+    } else if (pathMode) {
+      viewMode = `Trace Path (${pathMode.fromName} -> ${pathMode.toName})`;
+      modeSlug = 'trace-path';
+    }
+
+    const content = buildGraphMarkdown({
+      workspacePath: wsPath,
+      viewMode,
+      filters,
+      nodes,
+      edges,
+      focusId,
+      cycleGroups: fullGraphMode?.cycleGroups ?? [],
+    });
+    const defaultName = defaultMarkdownFilename(wsPath, modeSlug);
+    return { defaultName, content };
+  }, [edges, focusId, fullGraphLens, fullGraphMode, hideOrphans, impactMode, nodes, pathMode, workspace?.root]);
+
+  const handleSaveMarkdown = useCallback(async () => {
+    setExportMenuOpen(false);
+    try {
+      const { defaultName, content } = buildCurrentMarkdownExport();
+      const savedPath = await invoke<string | null>('save_markdown_cmd', {
+        defaultName,
+        content,
+      });
+      if (savedPath) {
+        showExportFeedback('saved');
+      }
+    } catch (err) {
+      setIndexError(err instanceof Error ? err.message : String(err));
+    }
+  }, [buildCurrentMarkdownExport, showExportFeedback]);
+
+  const handleCopyMarkdown = useCallback(async () => {
+    setExportMenuOpen(false);
+    try {
+      const { content } = buildCurrentMarkdownExport();
+      await navigator.clipboard.writeText(content);
+      showExportFeedback('copied');
+    } catch (err) {
+      setIndexError(err instanceof Error ? err.message : String(err));
+    }
+  }, [buildCurrentMarkdownExport, showExportFeedback]);
+
+  const handleCopyAiContextPack = useCallback(async () => {
+    setExportMenuOpen(false);
+    try {
+      const focusNode = nodes.find((n) => n.data.file.id === focusId) ?? nodes[0];
+      if (!focusNode) return;
+      const pack = buildAiContextPack({
+        workspacePath: workspace?.root ?? 'workspace',
+        focusFile: focusNode.data.file,
+        nodes,
+        edges,
+        cycleGroups: fullGraphMode?.cycleGroups ?? [],
+      });
+      await navigator.clipboard.writeText(pack);
+      showExportFeedback('copied');
+    } catch (err) {
+      setIndexError(err instanceof Error ? err.message : String(err));
+    }
+  }, [edges, focusId, fullGraphMode?.cycleGroups, nodes, showExportFeedback, workspace?.root]);
+
+  const handleCopyMcpConfig = useCallback(async () => {
+    setExportMenuOpen(false);
+    try {
+      const snippet = await invoke<string>('get_mcp_config_snippet_cmd');
+      await navigator.clipboard.writeText(snippet);
+      showExportFeedback('copied');
+    } catch (err) {
+      setIndexError(err instanceof Error ? err.message : String(err));
+    }
+  }, [showExportFeedback]);
+
   // Progressive Flow live SSE listener
   useEffect(() => {
     const unlistenStatus = listen<BridgeStatus>('ale-bridge-status', (e) => {
@@ -890,12 +1324,23 @@ function MindMapStudio() {
     const unlistenEvent = listen<LiveEventWithId>('ale-live-event', async (e) => {
       const { fileId, event } = e.payload;
       if (fileId === null) return;
+      const previewPath = previewFileRef.current?.relPath;
+      if (
+        event.action === 'edit' &&
+        !followRef.current &&
+        previewPath?.toLowerCase() === event.relPath.toLowerCase()
+      ) {
+        void loadPreview(fileId, null);
+      }
 
       // Pulse highlight for 2.8s
+      const pulseTs = event.ts || Date.now();
       setLivePulses((prev) => ({
         ...prev,
         [fileId]: { action: event.action, provider: event.provider },
       }));
+      setFlowPulseTs((prev) => ({ ...prev, [fileId]: pulseTs }));
+      setFlowLogs((prev) => appendFlowLog(prev, liveEventToLogEntry(e.payload, pulseTs)));
       if (pulseTimersRef.current[fileId]) {
         window.clearTimeout(pulseTimersRef.current[fileId]);
       }
@@ -928,6 +1373,19 @@ function MindMapStudio() {
           setActiveTrailIdx(next.length - 1);
           return next;
         });
+      }
+
+      if (viewModeRef.current === 'flow') {
+        if (followRef.current) {
+          setFocusId(fileId);
+          void loadPreview(fileId, null);
+        }
+        return;
+      }
+
+      // Only update ReactFlow Micro canvas & camera when Micro View is active
+      if (viewModeRef.current !== 'micro') {
+        return;
       }
 
       // Accumulate node onto Progressive Flow Canvas (never wipe existing nodes!)
@@ -989,6 +1447,108 @@ function MindMapStudio() {
       void unlistenEvent.then((f) => f());
     };
   }, [allocPosition, loadPreview, makeFlowNode, setCenter, setEdges, setNodes]);
+
+  // Flow mode lazy graph fetch & impact synchronization
+  useEffect(() => {
+    if (viewMode !== 'flow' || !workspace) return;
+    let cancelled = false;
+    void invoke<FullGraphPayload>('get_full_graph_cmd')
+      .then((res) => {
+        if (!cancelled) setFlowGraphData(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFlowGraphData(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [graphRefreshToken, viewMode, workspace]);
+
+  useEffect(() => {
+    if (!shouldFetchFlowImpact(viewMode, flowMode, focusId)) {
+      setFlowImpactPayload(null);
+      return;
+    }
+    let cancelled = false;
+    void invoke<ImpactPayload>('compute_impact_cmd', {
+      fileId: focusId,
+      maxDepth: 3,
+      maxNodes: 40,
+    })
+      .then((res) => {
+        if (!cancelled) setFlowImpactPayload(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFlowImpactPayload(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [flowMode, focusId, graphRefreshToken, viewMode]);
+
+  useEffect(() => {
+    if (viewMode !== 'flow' || focusId === null) return;
+    if (previewFileRef.current?.fileId !== focusId) {
+      void loadPreview(focusId, null);
+    }
+  }, [focusId, loadPreview, viewMode]);
+
+  const flowLivePulseMap = useMemo(() => {
+    const map = new Map<number, LivePulseEntry>();
+    for (const [idStr, p] of Object.entries(livePulses)) {
+      const id = Number(idStr);
+      map.set(id, {
+        fileId: id,
+        action: p.action,
+        provider: p.provider,
+        ts: flowPulseTs[id] ?? Date.now(),
+      });
+    }
+    return map;
+  }, [flowPulseTs, livePulses]);
+
+  const flowSubset = useMemo(() => {
+    if (!flowGraphData) return null;
+    const impactIds = flowImpactPayload
+      ? new Set([
+          flowImpactPayload.target.id,
+          ...flowImpactPayload.nodes.map((n) => n.node.id),
+        ])
+      : undefined;
+    const liveIds = new Set(flowLivePulseMap.keys());
+    return selectHighSignalSubset({
+      nodes: flowGraphData.nodes,
+      edges: flowGraphData.edges,
+      focusFileId: focusId,
+      impactFileIds: impactIds,
+      cycleGroups: flowGraphData.cycleGroups,
+      liveFileIds: liveIds,
+      selectedFolderPath,
+    });
+  }, [flowGraphData, flowImpactPayload, flowLivePulseMap, focusId, selectedFolderPath]);
+
+  const flowLayout = useMemo(() => {
+    if (!flowSubset) return null;
+    return layoutVerticalHubSpine(flowSubset, focusId);
+  }, [flowSubset, focusId]);
+
+  const flowModuleLoads = useMemo(() => {
+    if (!flowGraphData) return [];
+    return computeModuleLoads(flowGraphData.nodes, flowGraphData.cycleGroups, 9);
+  }, [flowGraphData]);
+
+  const flowHudStats = useMemo(() => {
+    return computeFlowHudStats({
+      totalFiles: flowGraphData?.nodes.length ?? workspace?.fileCount ?? 0,
+      totalEdges: flowGraphData?.edges.length ?? workspace?.edgeCount ?? 0,
+      activeCount: flowLayout?.nodes.length ?? 0,
+      health: healthData,
+      cycleGroupsCount:
+        flowGraphData?.cycleGroups.length ?? healthData?.cycleGroupsCount ?? 0,
+      nodes: flowGraphData?.nodes ?? [],
+      focusFileId: focusId,
+    });
+  }, [flowGraphData, flowLayout, focusId, healthData, workspace]);
 
   // Sync live pulses, trail badges, focus & preview state ONLY for nodes that actually changed
   const trailSeqByFile = useMemo(() => {
@@ -1108,6 +1668,13 @@ function MindMapStudio() {
     return result;
   }, [cycleSccMap, edges, focusId, fullGraphLens, fullGraphMode, pathMode]);
 
+  const microViewportData = useMemo(() => {
+    if (fullGraphMode) {
+      return { nodes, edges: styledEdges, truncated: false };
+    }
+    return enforceMicroNodeCap(nodes, styledEdges, MAX_MICRO_NODES, focusId);
+  }, [focusId, fullGraphMode, nodes, styledEdges]);
+
   useEffect(() => {
     setNodes((prev) => {
       let anyChanged = false;
@@ -1219,295 +1786,320 @@ function MindMapStudio() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: 'var(--bg-canvas)' }}>
-      {/* Claude Top Studio Bar */}
+      {/* Compact 3-Zone Studio Top Bar */}
       <header
-        className="flex h-12 shrink-0 items-center justify-between gap-3 border-b px-4"
+        className="flex h-12 shrink-0 items-center justify-between gap-3 border-b px-3"
         style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex items-center gap-2.5">
-          <img src="/icon.png" alt="Code MindMap" className="h-6 w-6 rounded-md shadow-xs" />
+        {/* Left Zone: Brand + Explorer + Workspace Actions */}
+        <div className="flex items-center gap-2">
+          <img src="/icon.png" alt="Code MindMap" className="h-6 w-6" />
           <span className="text-sm font-bold tracking-tight" style={{ color: 'var(--accent)' }}>
             Code MindMap
           </span>
+          {workspace && (
+            <button
+              type="button"
+              onClick={() => setTreeOpen((v) => !v)}
+              className={`cm-btn-icon ${treeOpen ? 'cm-btn-active' : ''}`}
+              title="Toggle File Tree Explorer"
+            >
+              {treeOpen ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
+            </button>
+          )}
           <button
             type="button"
             disabled={indexing}
             onClick={() => void handlePickFolder()}
-            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition hover:border-[var(--accent)]"
-            style={{
-              background: 'var(--bg-elevated)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-primary)',
-            }}
+            className="cm-btn"
           >
             <FolderOpen className="h-3.5 w-3.5" />
-            {indexing ? 'Indexing…' : 'Open Folder'}
+            {indexing ? 'Indexing…' : 'Open'}
           </button>
-
           {workspace && (
-            <>
-              <button
-                type="button"
-                disabled={indexing}
-                title="Re-index current workspace"
-                onClick={() => void openWorkspacePath(workspace.root, focusId)}
-                className="rounded-lg border p-1.5 transition hover:border-[var(--accent)]"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${indexing ? 'animate-spin' : ''}`} />
-              </button>
-              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                {workspace.fileCount} files · {workspace.edgeCount} edges · {workspace.durationMs}ms
-              </span>
-              {roslynStatus && (
-                <span
-                  className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium"
-                  style={{
-                    background:
-                      roslynStatus.status === 'ready'
-                        ? 'rgba(34, 197, 94, 0.12)'
-                        : roslynStatus.status === 'running'
-                        ? 'var(--accent-soft)'
-                        : 'var(--bg-elevated)',
-                    borderColor:
-                      roslynStatus.status === 'ready'
-                        ? 'rgba(34, 197, 94, 0.4)'
-                        : roslynStatus.status === 'running'
-                        ? 'var(--accent)'
-                        : 'var(--border-subtle)',
-                    color:
-                      roslynStatus.status === 'ready'
-                        ? '#4ade80'
-                        : roslynStatus.status === 'running'
-                        ? 'var(--accent)'
-                        : 'var(--text-muted)',
-                  }}
-                  title={roslynStatus.message}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      roslynStatus.status === 'running' ? 'animate-pulse bg-current' : 'bg-current'
-                    }`}
-                  />
-                  {roslynStatus.status === 'running'
-                    ? 'Roslyn analyzing…'
-                    : roslynStatus.status === 'ready'
-                    ? 'Roslyn ready'
-                    : 'Tree-sitter fallback'}
-                </span>
-              )}
-            </>
+            <button
+              type="button"
+              disabled={indexing}
+              title="Re-index current workspace"
+              onClick={() => void openWorkspacePath(workspace.root, focusId)}
+              className="cm-btn-icon"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${indexing ? 'animate-spin' : ''}`} />
+            </button>
           )}
         </div>
 
-        {/* Centered Command Palette Trigger */}
-        <button
-          type="button"
-          onClick={() => setSearchOpen(true)}
-          className="flex w-72 items-center justify-between rounded-lg border px-3 py-1 text-xs transition hover:border-[var(--accent)]"
-          style={{
-            background: 'var(--bg-canvas)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-muted)',
-          }}
-        >
-          <span className="flex items-center gap-2">
-            <Search className="h-3.5 w-3.5" />
-            Search files & symbols…
-          </span>
-          <kbd
-            className="rounded border px-1.5 py-0.5 text-[10px]"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            Ctrl+K
-          </kbd>
-        </button>
-
-        {/* Right Controls */}
+        {/* Center Zone: Segmented View Switcher + Command Palette */}
         <div className="flex items-center gap-2">
           {workspace && (
-            <button
-              type="button"
-              onClick={() => {
-                if (fullGraphMode) {
-                  const fallbackId = focusId ?? workspace.initialFocusId;
-                  if (fallbackId !== null) {
-                    void seedFocusCanvas(fallbackId);
-                  } else {
-                    setFullGraphMode(null);
-                  }
-                } else {
-                  setFullGraphWarningOpen(true);
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition hover:border-[var(--accent)]"
-              style={{
-                background: fullGraphMode ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                borderColor: fullGraphMode ? 'var(--accent)' : 'var(--border-subtle)',
-                color: fullGraphMode ? 'var(--accent)' : 'var(--text-secondary)',
-              }}
-              title="Full Graph: show all files, Refs & Objects"
-            >
-              <Network className="h-3.5 w-3.5" />
-              Full Graph
-            </button>
-          )}
-          {workspace && focusId !== null && (
-            <>
+            <div className="cm-segmented text-[11px] font-medium">
               <button
                 type="button"
-                onClick={() => void runImpactAnalysis(focusId, impactMode?.depth ?? 3)}
-                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition hover:border-[var(--accent)]"
+                onClick={() => setViewMode('micro')}
+                className="cursor-pointer rounded-md px-2.5 py-1 transition"
                 style={{
-                  background: impactMode ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                  borderColor: impactMode ? 'var(--accent)' : 'var(--border-subtle)',
-                  color: impactMode ? 'var(--accent)' : 'var(--text-secondary)',
+                  background: viewMode === 'micro' ? 'var(--accent)' : 'transparent',
+                  color: viewMode === 'micro' ? '#fff' : 'var(--text-secondary)',
                 }}
-                title="Blast Radius: see all callers affected by editing this file"
+                title="Micro Focus / Impact / AI Trail (default)"
               >
-                <GitFork className="h-3.5 w-3.5" />
-                Impact
+                Micro
               </button>
               <button
                 type="button"
-                onClick={() => setPathPickerOpen(true)}
-                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition hover:border-[var(--accent)]"
+                onClick={() => setViewMode('macro')}
+                className="cursor-pointer rounded-md px-2.5 py-1 transition"
                 style={{
-                  background: pathMode ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                  borderColor: pathMode ? 'var(--accent)' : 'var(--border-subtle)',
-                  color: pathMode ? 'var(--accent)' : 'var(--text-secondary)',
+                  background: viewMode === 'macro' ? 'var(--accent)' : 'transparent',
+                  color: viewMode === 'macro' ? '#fff' : 'var(--text-secondary)',
                 }}
-                title="Trace shortest dependency path from focused file to another file"
+                title="Macro Architecture Clusters"
               >
-                <Route className="h-3.5 w-3.5" />
-                Trace Path
+                Macro
               </button>
-            </>
+              <button
+                type="button"
+                onClick={() => setViewMode('dsm')}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 transition"
+                style={{
+                  background: viewMode === 'dsm' ? 'var(--accent)' : 'transparent',
+                  color: viewMode === 'dsm' ? '#fff' : 'var(--text-secondary)',
+                }}
+                title="Dependency Structure Matrix (DSM)"
+              >
+                <Grid3X3 className="h-3 w-3" />
+                DSM
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('flow')}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 transition"
+                style={{
+                  background: viewMode === 'flow' ? 'var(--accent)' : 'transparent',
+                  color: viewMode === 'flow' ? '#fff' : 'var(--text-secondary)',
+                }}
+                title="Mission-Control Neural Flow & Telemetry"
+              >
+                <Activity className="h-3 w-3" />
+                Flow
+              </button>
+            </div>
           )}
-          {pendingUpdate && (
-            <button
-              type="button"
-              disabled={updating}
-              onClick={async () => {
-                setUpdating(true);
-                try {
-                  await pendingUpdate.downloadAndInstall();
-                  await relaunch();
-                } catch {
-                  setUpdating(false);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition hover:opacity-90 disabled:opacity-60"
-              style={{
-                background: 'var(--accent-soft)',
-                borderColor: 'var(--accent)',
-                color: 'var(--accent)',
-              }}
-              title={`Download and install v${pendingUpdate.version}`}
-            >
-              {updating ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Download className="h-3 w-3" />
-              )}
-              {updating ? 'Updating…' : `Update v${pendingUpdate.version}`}
-            </button>
-          )}
+
           <button
             type="button"
-            onClick={() => setFollowAgent((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition"
+            onClick={() => setSearchOpen(true)}
+            className="flex w-56 cursor-pointer items-center justify-between rounded-lg border px-2.5 py-1 text-xs transition hover:border-[var(--accent)]"
             style={{
-              background: followAgent ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-              borderColor: followAgent ? 'var(--accent)' : 'var(--border-subtle)',
-              color: followAgent ? 'var(--accent)' : 'var(--text-muted)',
+              background: 'var(--bg-canvas)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-muted)',
             }}
           >
-            <Radio className="h-3 w-3" />
-            {followAgent ? 'Follow: ON' : 'Follow: PAUSED'}
+            <span className="flex items-center gap-1.5 truncate">
+              <Search className="h-3.5 w-3.5 shrink-0" />
+              Search…
+            </span>
+            <kbd
+              className="rounded border px-1 py-0.5 text-[10px]"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              Ctrl+K
+            </kbd>
           </button>
+        </div>
 
-          {nodes.length > 0 && (
-            <>
+        {/* Right Zone: Analyze Menu + Export Menu + Preview + Theme + Settings */}
+        <div className="flex items-center gap-1.5">
+          {workspace && (
+            <div ref={analyzeMenuRef} className="relative">
               <button
                 type="button"
-                title="Fit canvas"
-                onClick={() => void fitView({ padding: 0.22, duration: 350 })}
-                className="rounded-lg border p-1.5 transition hover:border-[var(--accent)]"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
+                onClick={() => setAnalyzeMenuOpen((v) => !v)}
+                className={`cm-btn ${
+                  analyzeMenuOpen || healthOpen || impactMode || pathMode || fullGraphMode
+                    ? 'cm-btn-active'
+                    : ''
+                }`}
+                title="Architecture analysis & dependency tools"
               >
-                <Maximize2 className="h-3.5 w-3.5" />
+                <Activity className="h-3.5 w-3.5" />
+                Analyze
+                <ChevronDown className="h-3 w-3 opacity-70" />
               </button>
-              <button
-                type="button"
-                title="Reset canvas to current focus"
-                onClick={() => {
-                  if (focusId !== null) void seedFocusCanvas(focusId);
-                }}
-                className="rounded-lg border p-1.5 transition hover:border-[var(--accent)]"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                <Eraser className="h-3.5 w-3.5" />
-              </button>
-            </>
+              {analyzeMenuOpen && (
+                <div className="cm-popover absolute right-0 top-full z-40 mt-1.5 w-56">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAnalyzeMenuOpen(false);
+                      setHealthOpen((v) => !v);
+                      void refreshHealth();
+                    }}
+                    className="cm-menu-item"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Activity className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                      Health Audit
+                    </span>
+                    {healthData && (
+                      <span
+                        className="font-mono-code rounded px-1.5 py-0.5 text-[10px] font-bold"
+                        style={{
+                          background: 'var(--bg-canvas)',
+                          color:
+                            healthData.score >= 80
+                              ? 'var(--status-ok)'
+                              : healthData.score >= 50
+                              ? 'var(--status-warn)'
+                              : 'var(--status-danger)',
+                        }}
+                      >
+                        {healthData.score}/100
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={focusId === null}
+                    onClick={() => {
+                      setAnalyzeMenuOpen(false);
+                      if (focusId !== null) {
+                        setViewMode('micro');
+                        void runImpactAnalysis(focusId, impactMode?.depth ?? 3);
+                      }
+                    }}
+                    className="cm-menu-item"
+                  >
+                    <span className="flex items-center gap-2">
+                      <GitFork className="h-3.5 w-3.5" style={{ color: 'var(--status-info)' }} />
+                      Blast Radius (Impact)
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={focusId === null}
+                    onClick={() => {
+                      setAnalyzeMenuOpen(false);
+                      setViewMode('micro');
+                      setPathPickerOpen(true);
+                    }}
+                    className="cm-menu-item"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Route className="h-3.5 w-3.5" style={{ color: 'var(--status-warn)' }} />
+                      Trace Shortest Path
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAnalyzeMenuOpen(false);
+                      if (fullGraphMode) {
+                        setViewMode('micro');
+                        const fallbackId = focusId ?? workspace.initialFocusId;
+                        if (fallbackId !== null) void seedFocusCanvas(fallbackId);
+                        else setFullGraphMode(null);
+                      } else {
+                        setFullGraphWarningOpen(true);
+                      }
+                    }}
+                    className="cm-menu-item"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Network className="h-3.5 w-3.5" style={{ color: 'var(--status-god)' }} />
+                      {fullGraphMode ? 'Exit Full Graph' : 'Full Graph (All Refs)'}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
-          <div
-            className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium"
-            style={{
-              background: 'var(--bg-elevated)',
-              borderColor: bridgeStatus.connected ? 'rgba(74, 222, 128, 0.4)' : 'rgba(248, 113, 113, 0.4)',
-              color: bridgeStatus.connected ? '#4ADE80' : '#F87171',
-            }}
-            title={bridgeStatus.reason ?? 'Connected to agent-live-explorer SSE'}
-          >
-            <span
-              className="h-2 w-2 rounded-full"
-              style={{ background: bridgeStatus.connected ? '#4ADE80' : '#F87171' }}
-            />
-            {bridgeStatus.connected ? 'ALE: Connected' : 'ALE: Offline'}
-          </div>
+          {workspace && (
+            <div ref={exportMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setExportMenuOpen((v) => !v)}
+                className={`cm-btn ${exportMenuOpen || exportFeedback ? 'cm-btn-active' : ''}`}
+                title="Export graph, AI Context Pack, or MCP config"
+              >
+                {exportFeedback ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <FileDown className="h-3.5 w-3.5" />
+                )}
+                {exportFeedback === 'saved'
+                  ? 'Saved!'
+                  : exportFeedback === 'copied'
+                  ? 'Copied!'
+                  : 'Export'}
+                <ChevronDown className="h-3 w-3 opacity-70" />
+              </button>
+              {exportMenuOpen && (
+                <div className="cm-popover absolute right-0 top-full z-40 mt-1.5 w-52">
+                  <button
+                    type="button"
+                    disabled={nodes.length === 0}
+                    onClick={() => void handleSaveMarkdown()}
+                    className="cm-menu-item"
+                  >
+                    <span className="flex items-center gap-2">
+                      <FileDown className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                      Save as .md…
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={nodes.length === 0}
+                    onClick={() => void handleCopyMarkdown()}
+                    className="cm-menu-item"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Copy className="h-3.5 w-3.5" style={{ color: 'var(--text-secondary)' }} />
+                      Copy Markdown
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={nodes.length === 0}
+                    onClick={() => void handleCopyAiContextPack()}
+                    className="cm-menu-item"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Bot className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                      Copy AI Context Pack
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyMcpConfig()}
+                    className="cm-menu-item"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Terminal className="h-3.5 w-3.5" style={{ color: 'var(--status-ok)' }} />
+                      Copy MCP Config
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           <button
             type="button"
             onClick={() => setPreviewOpen((v) => !v)}
-            className="rounded-lg border p-1.5 transition hover:border-[var(--accent)]"
-            style={{
-              background: previewOpen ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-              borderColor: previewOpen ? 'var(--accent)' : 'var(--border-subtle)',
-              color: previewOpen ? 'var(--accent)' : 'var(--text-secondary)',
-            }}
+            className={`cm-btn-icon ${previewOpen ? 'cm-btn-active' : ''}`}
             title="Toggle Code Preview (Ctrl+\)"
           >
-            {previewOpen ? (
-              <PanelRightClose className="h-3.5 w-3.5" />
-            ) : (
-              <PanelRightOpen className="h-3.5 w-3.5" />
-            )}
+            {previewOpen ? <PanelRightClose className="h-3.5 w-3.5" /> : <PanelRightOpen className="h-3.5 w-3.5" />}
           </button>
 
           <button
             type="button"
             onClick={() => setThemeMode((m) => (m === 'dark' ? 'light' : 'dark'))}
-            className="rounded-lg border p-1.5 transition hover:border-[var(--accent)]"
-            style={{
-              background: 'var(--bg-elevated)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
-            title="Toggle Claude Dark / Cream Light"
+            className="cm-btn-icon"
+            title="Toggle Dark / Cream Light"
           >
             {themeMode === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
           </button>
@@ -1515,12 +2107,7 @@ function MindMapStudio() {
           <button
             type="button"
             onClick={() => setBridgeOpen((v) => !v)}
-            className="rounded-lg border p-1.5 transition hover:border-[var(--accent)]"
-            style={{
-              background: 'var(--bg-elevated)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
+            className="cm-btn-icon"
             title="ALE Bridge Settings"
           >
             <Settings className="h-3.5 w-3.5" />
@@ -1530,7 +2117,25 @@ function MindMapStudio() {
 
       {/* Main Split Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Progressive Flow Canvas */}
+        {workspace && treeOpen && (
+          <FileTreeSidebar
+            workspaceKey={workspace.root}
+            refreshToken={graphRefreshToken}
+            focusedFileId={focusId}
+            onSelectFolder={(dirPath) => {
+              setSelectedFolderPath(dirPath);
+            }}
+            onSelectFile={(fid) => {
+              if (viewModeRef.current === 'flow') {
+                setFocusId(fid);
+                void loadPreview(fid, null);
+              } else {
+                handleDrillDownFile(fid);
+              }
+            }}
+          />
+        )}
+        {/* Progressive Flow Canvas / Macro WebGL / DSM */}
         <div className="relative flex-1 overflow-hidden">
           {!workspace && !indexing ? (
             <div className="flex h-full items-center justify-center p-6">
@@ -1542,7 +2147,7 @@ function MindMapStudio() {
                   <img
                     src="/icon.png"
                     alt="Code MindMap"
-                    className="mx-auto mb-3 h-14 w-14 rounded-2xl shadow-lg"
+                    className="mx-auto mb-3 h-14 w-14 drop-shadow-md"
                   />
                   <h1 className="text-xl font-bold" style={{ color: 'var(--accent)' }}>
                     Code MindMap
@@ -1814,40 +2419,204 @@ function MindMapStudio() {
                 </div>
               )}
 
-              <ReactFlow
-              nodes={nodes}
-              edges={styledEdges}
-              nodeTypes={NODE_TYPES}
-              edgeTypes={EDGE_TYPES}
-              defaultEdgeOptions={{ type: 'spline' }}
-              onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
-              onNodeClick={(_ev, node) => {
-                const fid = Number(node.id);
-                setFocusId(fid);
-                if (previewOpen) {
-                  void loadPreview(fid, null);
-                }
-              }}
-              onNodeDoubleClick={(_ev, node) => {
-                void seedFocusCanvas(Number(node.id));
-              }}
-              onlyRenderVisibleElements
-              fitView
-              minZoom={0.25}
-              maxZoom={2.2}
-              proOptions={{ hideAttribution: true }}
-            >
-              <Background gap={28} size={1.2} color="var(--grid-dot)" />
-              <Controls />
-              <MiniMap nodeColor={() => 'var(--accent)'} maskColor="rgba(0,0,0,0.28)" />
-            </ReactFlow>
+              {viewMode === 'macro' && workspace ? (
+                <MacroGraphCanvas
+                  workspaceKey={workspace.root}
+                  refreshToken={graphRefreshToken}
+                  themeMode={themeMode}
+                  selectedFolderPath={selectedFolderPath}
+                  onDrillDownFile={handleDrillDownFile}
+                />
+              ) : viewMode === 'dsm' && workspace ? (
+                <DsmMatrixView
+                  workspaceKey={workspace.root}
+                  refreshToken={graphRefreshToken}
+                  themeMode={themeMode}
+                  onSelectClusterPair={() => setViewMode('macro')}
+                />
+              ) : viewMode === 'flow' && workspace ? (
+                <div className="flex h-full w-full flex-col overflow-hidden bg-[#0B0D12]">
+                  <FlowHudBar
+                    stats={flowHudStats}
+                    mode={flowMode}
+                    onChangeMode={setFlowMode}
+                    autoFocusLive={followAgent}
+                    onToggleAutoFocusLive={() => setFollowAgent((v) => !v)}
+                    dockOpen={flowDockOpen}
+                    onToggleDock={() => setFlowDockOpen((v) => !v)}
+                    onFitView={() => setFlowFitNonce((n) => n + 1)}
+                    truncatedCapInfo={
+                      flowSubset?.truncated
+                        ? {
+                            shown: flowSubset.nodes.length,
+                            total: flowSubset.totalFiles,
+                          }
+                        : null
+                    }
+                  />
+                  <div className="relative min-h-0 flex-1 overflow-hidden">
+                    {flowLayout && flowGraphData ? (
+                      <NeuralFlowCanvas
+                        layout={flowLayout}
+                        mode={flowMode}
+                        focusFileId={focusId}
+                        impactPayload={flowImpactPayload}
+                        cycleGroups={flowGraphData.cycleGroups}
+                        livePulses={flowLivePulseMap}
+                        fitRequestNonce={flowFitNonce}
+                        onFocusFile={(fid) => {
+                          setFocusId(fid);
+                          void loadPreview(fid, null);
+                          const node = flowGraphData.nodes.find((n) => n.id === fid);
+                          if (node) {
+                            setFlowLogs((prev) =>
+                              appendFlowLog(prev, {
+                                ts: Date.now(),
+                                tag: 'FOCUS',
+                                message: node.relPath.split('/').pop() ?? node.relPath,
+                                fileId: fid,
+                                color: '#38BDF8',
+                              })
+                            );
+                          }
+                        }}
+                        onDrillDownToMicro={handleDrillDownFile}
+                      />
+                    ) : (
+                      <div className="font-mono-code flex h-full items-center justify-center text-xs text-slate-400">
+                        Loading neural telemetry graph…
+                      </div>
+                    )}
+                  </div>
+                  <TelemetryDock
+                    open={flowDockOpen}
+                    onToggleOpen={() => setFlowDockOpen((v) => !v)}
+                    logs={flowLogs}
+                    onClearLogs={() => setFlowLogs([])}
+                    moduleLoads={flowModuleLoads}
+                    previewFile={previewFile}
+                    highlightRange={highlightRange}
+                    themeMode={themeMode}
+                    health={healthData}
+                    impactPayload={flowImpactPayload}
+                    cycleGroupsCount={flowHudStats.cycles}
+                    godFileCount={flowHudStats.god}
+                    onFocusFile={(fid) => {
+                      setFocusId(fid);
+                      void loadPreview(fid, null);
+                    }}
+                    onSelectModule={(folder) => {
+                      setSelectedFolderPath(folder === '(root)' ? null : folder);
+                      if (flowGraphData) {
+                        const topId = selectTopFileInFolder(flowGraphData.nodes, folder);
+                        if (topId !== null) {
+                          setFocusId(topId);
+                          void loadPreview(topId, null);
+                        }
+                      }
+                    }}
+                    onSwitchFlowMode={setFlowMode}
+                  />
+                </div>
+              ) : (
+                <>
+                  {nodes.length > 0 && (
+                    <div
+                      className="absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-2.5 py-1 shadow-lg backdrop-blur-xs"
+                      style={{
+                        background: 'var(--bg-surface)',
+                        borderColor: microViewportData.truncated ? 'var(--accent)' : 'var(--border-strong)',
+                      }}
+                    >
+                      {microViewportData.truncated && (
+                        <span className="px-1.5 text-[10.5px]" style={{ color: 'var(--accent)' }}>
+                          Capped at {MAX_MICRO_NODES} nodes
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void fitView({ padding: 0.22, duration: 320 })}
+                        className="cm-btn !rounded-full !border-transparent !bg-transparent !px-2 !py-0.5 !text-[11px]"
+                        title="Fit canvas"
+                      >
+                        <Maximize2 className="h-3 w-3" />
+                        Fit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (focusId !== null) void seedFocusCanvas(focusId);
+                        }}
+                        className="cm-btn !rounded-full !border-transparent !bg-transparent !px-2 !py-0.5 !text-[11px]"
+                        title="Reset canvas to current focus"
+                      >
+                        <Eraser className="h-3 w-3" />
+                        Reset
+                      </button>
+                      {focusId !== null && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void runImpactAnalysis(focusId, impactMode?.depth ?? 3)}
+                            className={`cm-btn !rounded-full !border-transparent !px-2 !py-0.5 !text-[11px] ${
+                              impactMode ? 'cm-btn-active' : '!bg-transparent'
+                            }`}
+                            title="Blast Radius (Impact Analysis)"
+                          >
+                            <GitFork className="h-3 w-3" />
+                            Impact
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPathPickerOpen(true)}
+                            className={`cm-btn !rounded-full !border-transparent !px-2 !py-0.5 !text-[11px] ${
+                              pathMode ? 'cm-btn-active' : '!bg-transparent'
+                            }`}
+                            title="Trace shortest dependency path"
+                          >
+                            <Route className="h-3 w-3" />
+                            Path
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                  <ReactFlow
+                    nodes={microViewportData.nodes}
+                    edges={microViewportData.edges}
+                    nodeTypes={NODE_TYPES}
+                    edgeTypes={EDGE_TYPES}
+                    defaultEdgeOptions={{ type: 'spline' }}
+                    onNodesChange={onNodesChange}
+                    onEdgesChange={onEdgesChange}
+                    onNodeClick={(_ev, node) => {
+                      const fid = Number(node.id);
+                      setFocusId(fid);
+                      if (previewOpen) {
+                        void loadPreview(fid, null);
+                      }
+                    }}
+                    onNodeDoubleClick={(_ev, node) => {
+                      void seedFocusCanvas(Number(node.id));
+                    }}
+                    onlyRenderVisibleElements
+                    fitView
+                    minZoom={0.25}
+                    maxZoom={2.2}
+                    proOptions={{ hideAttribution: true }}
+                  >
+                    <Background gap={28} size={1.2} color="var(--grid-dot)" />
+                    <Controls />
+                    <MiniMap nodeColor={() => 'var(--accent)'} maskColor="rgba(0,0,0,0.28)" />
+                  </ReactFlow>
+                </>
+              )}
             </>
           )}
         </div>
 
         {/* Right Shiki Code Preview Pane */}
-        {previewOpen && (
+        {previewOpen && viewMode !== 'flow' && (
           <aside
             className="w-[460px] shrink-0 border-l"
             style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
@@ -1869,10 +2638,22 @@ function MindMapStudio() {
             />
           </aside>
         )}
+
+        <HealthAuditDrawer
+          open={healthOpen}
+          health={healthData}
+          loading={healthLoading}
+          onRefresh={() => void refreshHealth()}
+          onClose={() => setHealthOpen(false)}
+          onFocusFile={(fid) => {
+            setViewMode('micro');
+            void seedFocusCanvas(fid);
+          }}
+        />
       </div>
 
       {/* Bottom Replay Timeline Strip */}
-      {trail.length > 0 && (
+      {trail.length > 0 && viewMode !== 'flow' && (
         <footer
           className="flex h-11 shrink-0 items-center gap-2 border-t px-4"
           style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
@@ -1975,7 +2756,42 @@ function MindMapStudio() {
           const range: [number, number] | null = hit.symbol
             ? [hit.symbol.lineStart, hit.symbol.lineEnd]
             : null;
-          void seedFocusCanvas(hit.fileId, range);
+          const nextMode = resolveNextViewModeAfterSearch(viewMode);
+          setViewMode(nextMode);
+          if (nextMode === 'flow') {
+            setFocusId(hit.fileId);
+            void loadPreview(hit.fileId, range);
+          } else {
+            void seedFocusCanvas(hit.fileId, range);
+          }
+        }}
+      />
+
+      <StudioStatusBar
+        workspace={workspace}
+        roslynStatus={roslynStatus}
+        health={healthData}
+        healthOpen={healthOpen}
+        onToggleHealth={() => {
+          setHealthOpen((v) => !v);
+          void refreshHealth();
+        }}
+        bridgeStatus={bridgeStatus}
+        followAgent={followAgent}
+        onToggleFollow={() => setFollowAgent((v) => !v)}
+        licenseStatus={licenseStatus}
+        onOpenLicense={() => setLicenseModalOpen(true)}
+        pendingUpdate={pendingUpdate}
+        updating={updating}
+        onInstallUpdate={async () => {
+          if (!pendingUpdate) return;
+          setUpdating(true);
+          try {
+            await pendingUpdate.downloadAndInstall();
+            await relaunch();
+          } catch {
+            setUpdating(false);
+          }
         }}
       />
 
@@ -2067,6 +2883,13 @@ function MindMapStudio() {
           </div>
         </div>
       )}
+
+      <LicenseModal
+        open={licenseModalOpen}
+        status={licenseStatus}
+        onClose={() => setLicenseModalOpen(false)}
+        onUpdated={(next) => setLicenseStatus(next)}
+      />
 
       {bridgeOpen && (
         <div

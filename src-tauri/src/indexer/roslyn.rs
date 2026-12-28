@@ -45,17 +45,22 @@ pub fn find_dotnet_target(root: &Path) -> Option<PathBuf> {
     let mut slns = Vec::new();
     let mut csprojs = Vec::new();
 
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-                    if ext.eq_ignore_ascii_case("sln") {
-                        slns.push(p);
-                    } else if ext.eq_ignore_ascii_case("csproj") {
-                        csprojs.push(p);
-                    }
-                }
+    let walker = ignore::WalkBuilder::new(root)
+        .max_depth(Some(4))
+        .hidden(false)
+        .git_ignore(true)
+        .build();
+
+    for dent in walker.flatten() {
+        if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let p = dent.path();
+        if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+            if ext.eq_ignore_ascii_case("sln") {
+                slns.push(p.to_path_buf());
+            } else if ext.eq_ignore_ascii_case("csproj") {
+                csprojs.push(p.to_path_buf());
             }
         }
     }
@@ -65,33 +70,7 @@ pub fn find_dotnet_target(root: &Path) -> Option<PathBuf> {
         return Some(first);
     }
     csprojs.sort();
-    if let Some(first) = csprojs.into_iter().next() {
-        return Some(first);
-    }
-
-    // Fallback: check 1 level deeper (e.g. src/*.sln)
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            if let Ok(sub) = fs::read_dir(&dir) {
-                for s in sub.flatten() {
-                    let p = s.path();
-                    if p.is_file() {
-                        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                            if ext.eq_ignore_ascii_case("sln") {
-                                return Some(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    None
+    csprojs.into_iter().next()
 }
 
 pub fn roslyn_cache_key(target: &Path, files: &[FileNode]) -> u64 {
@@ -322,6 +301,7 @@ mod tests {
                     language: "csharp".into(),
                     mtime_ms: 100,
                     symbols: vec![],
+                    ..Default::default()
                 },
                 FileNode {
                     id: 1,
@@ -330,6 +310,7 @@ mod tests {
                     language: "csharp".into(),
                     mtime_ms: 200,
                     symbols: vec![],
+                    ..Default::default()
                 },
                 FileNode {
                     id: 2,
@@ -338,6 +319,7 @@ mod tests {
                     language: "typescript".into(),
                     mtime_ms: 300,
                     symbols: vec![],
+                    ..Default::default()
                 },
                 FileNode {
                     id: 3,
@@ -346,6 +328,7 @@ mod tests {
                     language: "typescript".into(),
                     mtime_ms: 400,
                     symbols: vec![],
+                    ..Default::default()
                 },
             ],
             path_to_id: HashMap::new(),
@@ -354,6 +337,7 @@ mod tests {
             used_by: HashMap::new(),
             index_duration_ms: 10,
             from_cache: false,
+            ..Default::default()
         };
         graph.rebuild_adjacency(vec![RefEdge {
             from_file: 2,
@@ -390,6 +374,7 @@ mod tests {
             language: "csharp".into(),
             mtime_ms: 100,
             symbols: vec![],
+            ..Default::default()
         }];
         let k1 = roslyn_cache_key(target, &files);
         files[0].mtime_ms = 101;

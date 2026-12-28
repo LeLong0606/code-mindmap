@@ -37,7 +37,7 @@ pub struct SymbolNode {
     pub line_end: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileNode {
     pub id: FileId,
     pub rel_path: String,
@@ -45,6 +45,12 @@ pub struct FileNode {
     pub language: String,
     pub mtime_ms: u64,
     pub symbols: Vec<SymbolNode>,
+    #[serde(default)]
+    pub is_god_file: bool,
+    #[serde(default)]
+    pub syntax_error_count: usize,
+    #[serde(default)]
+    pub has_designer_merged: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -91,12 +97,36 @@ pub struct ShortestPathResult {
     pub edges: Vec<RefEdge>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SymbolRef {
     pub file_id: FileId,
     pub rel_path: String,
     pub line: usize,
     pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthFileEntry {
+    pub file_id: FileId,
+    pub rel_path: String,
+    pub metric: usize,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceHealthPayload {
+    pub score: u8,
+    pub total_files: usize,
+    pub total_edges: usize,
+    pub cycle_groups_count: usize,
+    pub cycle_files: Vec<HealthFileEntry>,
+    pub god_files: Vec<HealthFileEntry>,
+    pub hub_files: Vec<HealthFileEntry>,
+    pub dead_code_files: Vec<HealthFileEntry>,
+    pub syntax_warning_files: Vec<HealthFileEntry>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,6 +138,8 @@ pub struct CodeGraph {
     pub lower_path_to_id: HashMap<String, FileId>,
     pub imports: HashMap<FileId, Vec<RefEdge>>,
     pub used_by: HashMap<FileId, Vec<RefEdge>>,
+    pub cycle_files: HashSet<FileId>,
+    pub search_index: crate::graph::search::SearchIndex,
     pub index_duration_ms: u128,
     pub from_cache: bool,
 }
@@ -148,85 +180,27 @@ impl CodeGraph {
                 .or_default()
                 .push(edge);
         }
+        self.cycle_files.clear();
+        for grp in self.find_cycle_groups() {
+            for fid in grp {
+                self.cycle_files.insert(fid);
+            }
+        }
+        self.search_index =
+            crate::graph::search::SearchIndex::build(&self.files, &self.cycle_files, &self.used_by);
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return self
-                .files
-                .iter()
-                .take(limit)
-                .map(|f| SearchHit {
-                    file_id: f.id,
-                    rel_path: f.rel_path.clone(),
-                    symbol: None,
-                    score: 0,
-                })
-                .collect();
+        if self.search_index.len() == self.files.len() {
+            self.search_index.search(&self.files, query, limit)
+        } else {
+            let tmp = crate::graph::search::SearchIndex::build(
+                &self.files,
+                &self.cycle_files,
+                &self.used_by,
+            );
+            tmp.search(&self.files, query, limit)
         }
-
-        let mut hits = Vec::new();
-        for f in &self.files {
-            let lower_path = f.rel_path.to_ascii_lowercase();
-            let base = lower_path.rsplit('/').next().unwrap_or(&lower_path);
-            if base == q {
-                hits.push(SearchHit {
-                    file_id: f.id,
-                    rel_path: f.rel_path.clone(),
-                    symbol: None,
-                    score: 1000,
-                });
-            } else if base.starts_with(&q) {
-                hits.push(SearchHit {
-                    file_id: f.id,
-                    rel_path: f.rel_path.clone(),
-                    symbol: None,
-                    score: 850 - base.len() as i32,
-                });
-            } else if lower_path.contains(&q) {
-                hits.push(SearchHit {
-                    file_id: f.id,
-                    rel_path: f.rel_path.clone(),
-                    symbol: None,
-                    score: 600 - lower_path.len() as i32,
-                });
-            }
-
-            for sym in &f.symbols {
-                let lower_sym = sym.name.to_ascii_lowercase();
-                if lower_sym == q {
-                    hits.push(SearchHit {
-                        file_id: f.id,
-                        rel_path: f.rel_path.clone(),
-                        symbol: Some(sym.clone()),
-                        score: 950,
-                    });
-                } else if lower_sym.starts_with(&q) {
-                    hits.push(SearchHit {
-                        file_id: f.id,
-                        rel_path: f.rel_path.clone(),
-                        symbol: Some(sym.clone()),
-                        score: 780 - lower_sym.len() as i32,
-                    });
-                } else if lower_sym.contains(&q) {
-                    hits.push(SearchHit {
-                        file_id: f.id,
-                        rel_path: f.rel_path.clone(),
-                        symbol: Some(sym.clone()),
-                        score: 520 - lower_sym.len() as i32,
-                    });
-                }
-            }
-        }
-
-        hits.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.rel_path.cmp(&b.rel_path))
-        });
-        hits.truncate(limit);
-        hits
     }
 
     pub fn compute_impact(
@@ -514,6 +488,165 @@ impl CodeGraph {
         groups.sort_by_key(|g| g[0]);
         groups
     }
+
+    pub fn is_entrypoint_candidate(f: &FileNode) -> bool {
+        let lower = f.rel_path.to_ascii_lowercase();
+        let fname = lower.rsplit('/').next().unwrap_or(&lower);
+        if matches!(
+            fname,
+            "program.cs" | "main.rs" | "lib.rs" | "main.ts" | "main.tsx" | "index.ts" | "index.tsx" | "app.tsx"
+        ) || fname.ends_with(".asmx.cs")
+            || fname.ends_with(".svc.cs")
+            || fname.ends_with("form.cs")
+            || fname.starts_with("frm")
+            || lower.contains("/controllers/")
+            || lower.contains("/forms/")
+            || lower.contains("test")
+        {
+            return true;
+        }
+        f.symbols.iter().any(|s| {
+            let n = s.name.as_str();
+            n == "Main"
+                || n == "OnStart"
+                || n == "Page_Load"
+                || n.ends_with("Form")
+                || n.ends_with("Controller")
+                || n.ends_with("Service")
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn find_dead_code_candidates(&self) -> Vec<FileId> {
+        self.files
+            .iter()
+            .filter(|f| {
+                self.used_by.get(&f.id).map_or(0, Vec::len) == 0
+                    && !Self::is_entrypoint_candidate(f)
+            })
+            .map(|f| f.id)
+            .collect()
+    }
+
+    pub fn compute_workspace_health(&self) -> WorkspaceHealthPayload {
+        let total_files = self.files.len();
+        let total_edges: usize = self.imports.values().map(|v| v.len()).sum();
+        let sccs = self.find_cycle_groups();
+        let cycle_groups_count = sccs.len();
+
+        let mut cycle_files = Vec::new();
+        let mut seen_cycle = HashSet::new();
+        for (idx, grp) in sccs.iter().enumerate() {
+            for &fid in grp {
+                if seen_cycle.insert(fid) {
+                    if let Some(f) = self.files.get(fid) {
+                        cycle_files.push(HealthFileEntry {
+                            file_id: fid,
+                            rel_path: f.rel_path.clone(),
+                            metric: grp.len(),
+                            detail: format!("Cycle #{} ({} files)", idx + 1, grp.len()),
+                        });
+                    }
+                }
+            }
+        }
+        cycle_files.truncate(40);
+
+        let mut god_files: Vec<HealthFileEntry> = self
+            .files
+            .iter()
+            .filter(|f| f.is_god_file)
+            .map(|f| HealthFileEntry {
+                file_id: f.id,
+                rel_path: f.rel_path.clone(),
+                metric: f.symbols.len(),
+                detail: format!(">2MB · {} symbols", f.symbols.len()),
+            })
+            .collect();
+        god_files.sort_by(|a, b| b.metric.cmp(&a.metric).then_with(|| a.rel_path.cmp(&b.rel_path)));
+        god_files.truncate(30);
+
+        let mut hub_files: Vec<HealthFileEntry> = self
+            .files
+            .iter()
+            .filter_map(|f| {
+                let callers = self.used_by.get(&f.id).map_or(0, Vec::len);
+                if callers >= 5 {
+                    Some(HealthFileEntry {
+                        file_id: f.id,
+                        rel_path: f.rel_path.clone(),
+                        metric: callers,
+                        detail: format!("{callers} callers"),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        hub_files.sort_by(|a, b| b.metric.cmp(&a.metric).then_with(|| a.rel_path.cmp(&b.rel_path)));
+        hub_files.truncate(25);
+
+        let dead_ids = self.find_dead_code_candidates();
+        let mut dead_code_files: Vec<HealthFileEntry> = dead_ids
+            .iter()
+            .filter_map(|&fid| {
+                self.files.get(fid).map(|f| {
+                    let imps = self.imports.get(&fid).map_or(0, Vec::len);
+                    HealthFileEntry {
+                        file_id: fid,
+                        rel_path: f.rel_path.clone(),
+                        metric: imps,
+                        detail: format!("0 callers · {imps} imports"),
+                    }
+                })
+            })
+            .collect();
+        dead_code_files.truncate(30);
+
+        let mut syntax_warning_files: Vec<HealthFileEntry> = self
+            .files
+            .iter()
+            .filter(|f| f.syntax_error_count > 0)
+            .map(|f| HealthFileEntry {
+                file_id: f.id,
+                rel_path: f.rel_path.clone(),
+                metric: f.syntax_error_count,
+                detail: format!("{} syntax error(s)", f.syntax_error_count),
+            })
+            .collect();
+        syntax_warning_files
+            .sort_by(|a, b| b.metric.cmp(&a.metric).then_with(|| a.rel_path.cmp(&b.rel_path)));
+        syntax_warning_files.truncate(25);
+
+        let score = if total_files == 0 {
+            100
+        } else {
+            let cyc_ratio = seen_cycle.len() as f64 / total_files as f64;
+            let god_ratio = self.files.iter().filter(|f| f.is_god_file).count() as f64 / total_files as f64;
+            let syn_ratio =
+                self.files.iter().filter(|f| f.syntax_error_count > 0).count() as f64 / total_files as f64;
+            let hub_ratio = self
+                .files
+                .iter()
+                .filter(|f| self.used_by.get(&f.id).map_or(0, Vec::len) >= 15)
+                .count() as f64
+                / total_files as f64;
+            let penalty = (cyc_ratio * 45.0) + (god_ratio * 25.0) + (syn_ratio * 20.0) + (hub_ratio * 15.0);
+            (100.0 - penalty).round().clamp(0.0, 100.0) as u8
+        };
+
+        WorkspaceHealthPayload {
+            score,
+            total_files,
+            total_edges,
+            cycle_groups_count,
+            cycle_files,
+            god_files,
+            hub_files,
+            dead_code_files,
+            syntax_warning_files,
+        }
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -554,6 +687,7 @@ mod tests {
             language: "tsx".to_string(),
             mtime_ms: 0,
             symbols: Vec::new(),
+            ..Default::default()
         });
         g.rebuild_adjacency(Vec::new());
 
@@ -580,6 +714,7 @@ mod tests {
                 language: "csharp".to_string(),
                 mtime_ms: 1,
                 symbols: Vec::new(),
+                ..Default::default()
             });
         }
         // frmMain(3) -> Auth(1) -> Connect(0)
@@ -642,6 +777,7 @@ mod tests {
             language: "typescript".into(),
             mtime_ms: 1,
             symbols: vec![],
+            ..Default::default()
         });
         g.files.push(FileNode {
             id: 1,
@@ -650,6 +786,7 @@ mod tests {
             language: "typescript".into(),
             mtime_ms: 1,
             symbols: vec![],
+            ..Default::default()
         });
         g.rebuild_adjacency(vec![RefEdge {
             from_file: 1,
@@ -677,6 +814,7 @@ mod tests {
                 language: "typescript".into(),
                 mtime_ms: 1,
                 symbols: vec![],
+                ..Default::default()
             });
         }
         g.rebuild_adjacency(vec![
@@ -692,5 +830,92 @@ mod tests {
             RefEdge { from_file: 4, to_file: 0, kind: EdgeKind::Import, symbol_hint: None },
         ]);
         assert_eq!(g.find_cycle_groups(), vec![vec![0, 1], vec![2, 3]]);
+    }
+
+    #[test]
+    fn p3_r7_entrypoint_classifier_excludes_winforms_and_flags_unused_helper() {
+        let mut g = CodeGraph::default();
+        g.files.push(FileNode {
+            id: 0,
+            rel_path: "Program.cs".into(),
+            abs_path: PathBuf::from("Program.cs"),
+            language: "csharp".into(),
+            mtime_ms: 1,
+            symbols: vec![SymbolNode {
+                name: "Main".into(),
+                kind: SymbolKind::Method,
+                line_start: 1,
+                line_end: 5,
+            }],
+            ..Default::default()
+        });
+        g.files.push(FileNode {
+            id: 1,
+            rel_path: "UserInterface/OrderForm.cs".into(),
+            abs_path: PathBuf::from("UserInterface/OrderForm.cs"),
+            language: "csharp".into(),
+            mtime_ms: 1,
+            symbols: vec![SymbolNode {
+                name: "OrderForm".into(),
+                kind: SymbolKind::Class,
+                line_start: 1,
+                line_end: 20,
+            }],
+            ..Default::default()
+        });
+        g.files.push(FileNode {
+            id: 2,
+            rel_path: "Utils/UnusedLegacyHelper.cs".into(),
+            abs_path: PathBuf::from("Utils/UnusedLegacyHelper.cs"),
+            language: "csharp".into(),
+            mtime_ms: 1,
+            symbols: vec![SymbolNode {
+                name: "UnusedLegacyHelper".into(),
+                kind: SymbolKind::Class,
+                line_start: 1,
+                line_end: 10,
+            }],
+            ..Default::default()
+        });
+        g.rebuild_adjacency(Vec::new());
+
+        let dead = g.find_dead_code_candidates();
+        assert_eq!(dead, vec![2]);
+    }
+
+    #[test]
+    fn compute_workspace_health_scores_clean_vs_tangled_graph() {
+        let mut clean = CodeGraph::default();
+        for id in 0..4 {
+            clean.files.push(FileNode {
+                id,
+                rel_path: format!("src/File{id}.ts"),
+                abs_path: PathBuf::from(format!("src/File{id}.ts")),
+                language: "typescript".into(),
+                mtime_ms: 1,
+                symbols: vec![],
+                ..Default::default()
+            });
+        }
+        clean.rebuild_adjacency(vec![
+            RefEdge { from_file: 0, to_file: 1, kind: EdgeKind::Import, symbol_hint: None },
+            RefEdge { from_file: 1, to_file: 2, kind: EdgeKind::Import, symbol_hint: None },
+        ]);
+        let clean_health = clean.compute_workspace_health();
+        assert_eq!(clean_health.score, 100);
+        assert_eq!(clean_health.cycle_groups_count, 0);
+
+        let mut dirty = clean.clone();
+        dirty.files[0].is_god_file = true;
+        dirty.files[1].syntax_error_count = 3;
+        dirty.rebuild_adjacency(vec![
+            RefEdge { from_file: 0, to_file: 1, kind: EdgeKind::Import, symbol_hint: None },
+            RefEdge { from_file: 1, to_file: 0, kind: EdgeKind::Import, symbol_hint: None },
+        ]);
+        let dirty_health = dirty.compute_workspace_health();
+        assert!(dirty_health.score < 70, "Expected penalized score, got {}", dirty_health.score);
+        assert_eq!(dirty_health.cycle_groups_count, 1);
+        assert_eq!(dirty_health.god_files.len(), 1);
+        assert_eq!(dirty_health.syntax_warning_files.len(), 1);
     }
 }

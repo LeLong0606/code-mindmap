@@ -23,3 +23,10 @@ tools/**/obj/
 .DS_Store
 Thumbs.db
 *.log
+
+# Local private working plans, reports, journals & commercial scratch notes
+plans/261227-*/
+plans/261228-*/
+plans/journals/
+plans/reports/
+docs/commercial-launch-checklist.md

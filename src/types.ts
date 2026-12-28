@@ -12,6 +12,102 @@ export type FileNodeInfo = {
   symbols: SymbolInfo[];
   importCount: number;
   usedByCount: number;
+  isGodFile?: boolean;
+  syntaxErrorCount?: number;
+  hasDesignerMerged?: boolean;
+};
+
+export type WorkspaceTreeRow = {
+  id: string;
+  name: string;
+  path: string;
+  kind: 'dir' | 'file';
+  depth: number;
+  fileId: number | null;
+  fileCount: number;
+  importCount: number;
+  usedByCount: number;
+  cycleCount: number;
+  godCount: number;
+  syntaxErrorCount: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
+};
+
+export type ClusterNodePayload = {
+  id: string;
+  label: string;
+  path: string;
+  fileCount: number;
+  symbolCount: number;
+  internalEdges: number;
+  externalImports: number;
+  externalUsedBy: number;
+  cycleCount: number;
+  godCount: number;
+  fileIds: number[];
+  x?: number;
+  y?: number;
+};
+
+export type ClusterEdgePayload = {
+  fromCluster: string;
+  toCluster: string;
+  weight: number;
+  hasCycle: boolean;
+};
+
+export type ClusterGraphPayload = {
+  clusters: ClusterNodePayload[];
+  edges: ClusterEdgePayload[];
+  totalFiles: number;
+  totalEdges: number;
+};
+
+export type DsmCellPayload = {
+  row: number;
+  col: number;
+  weight: number;
+  isUpperCycle: boolean;
+};
+
+export type DsmMatrixPayload = {
+  ids: string[];
+  labels: string[];
+  cells: DsmCellPayload[];
+  cycleEdgeCount: number;
+};
+
+export type LicenseStatusPayload = {
+  tier: 'free' | 'pro' | 'team' | 'enterprise';
+  valid: boolean;
+  perpetualFallbackActive: boolean;
+  customer?: string | null;
+  expiresAt?: number | null;
+  fallbackMaxVersion?: string | null;
+  macroUnlocked: boolean;
+  dsmUnlocked: boolean;
+  mcpUnlocked: boolean;
+  message: string;
+};
+
+export type HealthFileEntry = {
+  fileId: number;
+  relPath: string;
+  metric: number;
+  detail: string;
+};
+
+export type WorkspaceHealthPayload = {
+  score: number;
+  totalFiles: number;
+  totalEdges: number;
+  cycleGroupsCount: number;
+  cycleFiles: HealthFileEntry[];
+  godFiles: HealthFileEntry[];
+  hubFiles: HealthFileEntry[];
+  deadCodeFiles: HealthFileEntry[];
+  syntaxWarningFiles: HealthFileEntry[];
 };
 
 export type NeighborEdge = {
@@ -32,6 +128,11 @@ export type WorkspaceSummary = {
   durationMs: number;
   fromCache: boolean;
   initialFocusId: number | null;
+};
+
+export type WorkspaceReindexRequiredPayload = {
+  root: string;
+  changedPath: string;
 };
 
 export type SearchHit = {

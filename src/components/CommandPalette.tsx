@@ -26,14 +26,24 @@ export function CommandPalette({ open, onClose, onSelect, placeholder }: Props) 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    void invoke<SearchHit[]>('search_graph', { query, limit: 30 }).then((res) => {
-      if (!cancelled) {
-        setHits(res);
-        setActiveIdx(0);
-      }
-    });
+    const runSearch = () => {
+      void invoke<SearchHit[]>('search_graph', { query, limit: 30 }).then((res) => {
+        if (!cancelled) {
+          setHits(res);
+          setActiveIdx(0);
+        }
+      });
+    };
+    if (query.trim() === '') {
+      runSearch();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = setTimeout(runSearch, 70);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [open, query]);
 
@@ -74,7 +84,7 @@ export function CommandPalette({ open, onClose, onSelect, placeholder }: Props) 
                 onClose();
               }
             }}
-            placeholder={placeholder ?? 'Jump to file path, class, struct, or function...'}
+            placeholder={placeholder ?? 'Jump to file or symbol... (filters: ext:cs dir:UI cycle: god:)'}
             className="w-full bg-transparent text-sm outline-none"
             style={{ color: 'var(--text-primary)' }}
           />

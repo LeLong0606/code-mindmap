@@ -4,6 +4,7 @@ import {
   EdgeLabelRenderer,
   getBezierPath,
   type EdgeProps,
+  useStore,
 } from '@xyflow/react';
 import type { ElkEdgeSection } from '../utils/elkLayout.ts';
 
@@ -12,6 +13,7 @@ export type ElkSplineEdgeData = {
   isHighlighted?: boolean;
   accentColor?: string;
   showLabel?: boolean;
+  showLabelAtZoom?: boolean;
 };
 
 function buildElkSplinePath(
@@ -66,6 +68,10 @@ function buildElkSplinePath(
 }
 
 export const ElkSplineEdge = memo(function ElkSplineEdge(props: EdgeProps) {
+  const edgeData = (props.data ?? {}) as ElkSplineEdgeData;
+  const showZoomLabel = useStore(
+    (state) => !edgeData.showLabelAtZoom || state.transform[2] >= 0.7
+  );
   const {
     id,
     sourceX,
@@ -79,14 +85,12 @@ export const ElkSplineEdge = memo(function ElkSplineEdge(props: EdgeProps) {
     markerEnd,
     labelStyle,
     labelBgStyle,
-    data,
   } = props;
 
-  const edgeData = (data ?? {}) as ElkSplineEdgeData;
   const isHighlighted = Boolean(edgeData.isHighlighted);
   const accentColor =
     edgeData.accentColor ?? (style?.stroke as string | undefined) ?? 'var(--accent)';
-  const showLabel = edgeData.showLabel !== false;
+  const showLabel = edgeData.showLabel !== false && showZoomLabel;
 
   const spline = edgeData.elkSections?.length
     ? buildElkSplinePath(edgeData.elkSections, sourceX, sourceY, targetX, targetY)

@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  appendFlowLog,
+  deriveFlowDockKpis,
+  liveEventToLogEntry,
+  resolveNextViewModeAfterSearch,
+  selectTopFileInFolder,
+  shouldFetchFlowImpact,
+} from '../src/utils/neuralFlowEngine.ts';
+import type { FileNodeInfo, ImpactPayload, LiveEventWithId, WorkspaceHealthPayload } from '../src/types.ts';
+
+function makeFile(id: number, relPath: string, deg = 1): FileNodeInfo {
+  return {
+    id,
+    relPath,
+    language: 'csharp',
+    symbols: [],
+    importCount: deg,
+    usedByCount: deg,
+  };
+}
+
+test('NF-P4-T1: search selection preserves flow mode and keeps micro/macro/dsm returning to micro', () => {
+  assert.equal(resolveNextViewModeAfterSearch('flow'), 'flow');
+  assert.equal(resolveNextViewModeAfterSearch('micro'), 'micro');
+  assert.equal(resolveNextViewModeAfterSearch('macro'), 'micro');
+  assert.equal(resolveNextViewModeAfterSearch('dsm'), 'micro');
+});
+
+test('NF-P4-T2: selectTopFileInFolder selects highest degree file in chosen module', () => {
+  const files = [
+    makeFile(1, 'Services/Low.cs', 1),
+    makeFile(2, 'Services/Orders/OrderHub.cs', 25),
+    makeFile(3, 'UI/MainForm.cs', 40),
+  ];
+  assert.equal(selectTopFileInFolder(files, 'Services'), 2);
+  assert.equal(selectTopFileInFolder(files, 'Missing'), null);
+});
+
+test('NF-P4-T3: deriveFlowDockKpis handles null health and populated impact/health cleanly', () => {
+  const loadingKpi = deriveFlowDockKpis(null, null, 3, 2);
+  assert.equal(loadingKpi.scoreText, '--');
+  assert.equal(loadingKpi.cycleText, '3');
+  assert.equal(loadingKpi.godText, '2');
+
+  const health: WorkspaceHealthPayload = {
+    score: 62,
+    totalFiles: 100,
+    totalEdges: 250,
+    cycleGroupsCount: 4,
+    cycleFiles: [],
+    godFiles: [
+      { fileId: 1, relPath: 'God.cs', metric: 3, detail: '3MB' },
+    ],
+    hubFiles: [],
+    deadCodeFiles: [
+      { fileId: 2, relPath: 'Dead.cs', metric: 0, detail: '0' },
+    ],
+    syntaxWarningFiles: [],
+  };
+  const impact: ImpactPayload = {
+    target: makeFile(1, 'God.cs'),
+    nodes: [],
+    edges: [],
+    totalAffected: 19,
+    byFolder: [],
+  };
+  const loaded = deriveFlowDockKpis(health, impact, 4, 1);
+  assert.equal(loaded.scoreText, '62');
+  assert.equal(loaded.blastText, '19');
+  assert.equal(loaded.cycleText, '4');
+  assert.equal(loaded.godText, '1');
+  assert.equal(loaded.deadText, '1');
+});
+
+test('NF-P4-T4: shouldFetchFlowImpact and liveEventToLogEntry integrate cleanly', () => {
+  assert.equal(shouldFetchFlowImpact('flow', 'impact', 42), true);
+  assert.equal(shouldFetchFlowImpact('flow', 'overview', 42), false);
+  assert.equal(shouldFetchFlowImpact('micro', 'impact', 42), false);
+  assert.equal(shouldFetchFlowImpact('flow', 'impact', null), false);
+
+  const ev: LiveEventWithId = {
+    fileId: 12,
+    event: { relPath: 'BLL/Order.cs', action: 'edit', ts: 9999 },
+  };
+  const logEntry = liveEventToLogEntry(ev);
+  assert.equal(logEntry.tag, 'EDIT');
+  assert.equal(logEntry.fileId, 12);
+  assert.equal(logEntry.message, 'Order.cs');
+  const next = appendFlowLog([], logEntry);
+  assert.equal(next.length, 1);
+});

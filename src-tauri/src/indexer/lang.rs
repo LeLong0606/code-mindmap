@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::Instant;
 use tree_sitter::{Language, Node, Parser};
 
-use crate::graph::{SymbolKind, SymbolNode};
+use crate::graph::{FileId, FileNode, SymbolKind, SymbolNode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupportedLang {
@@ -74,6 +76,9 @@ pub fn detect_language(path: &Path) -> Option<SupportedLang> {
 pub struct ParsedFile {
     pub symbols: Vec<SymbolNode>,
     pub raw_imports: Vec<String>,
+    pub syntax_error_count: usize,
+    pub namespaces: Vec<String>,
+    pub type_refs: Vec<String>,
 }
 
 #[allow(dead_code)]
@@ -90,11 +95,28 @@ pub fn parse_file_ast_with_parser(
     if parser.set_language(&lang.ts_language()).is_err() {
         return ParsedFile::default();
     }
-    let Some(tree) = parser.parse(source, None) else {
+    let slice = if source.len() > 512 * 1024 {
+        let mut end = 512 * 1024;
+        while end > 0 && !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        &source[..end]
+    } else {
+        source
+    };
+    let Some(tree) = parser.parse(slice, None) else {
         return ParsedFile::default();
     };
     let mut out = ParsedFile::default();
-    walk_node(tree.root_node(), source.as_bytes(), lang, &mut out);
+    let deadline = Instant::now();
+    let mut visited = 0usize;
+    walk_node(tree.root_node(), slice.as_bytes(), lang, &deadline, &mut visited, &mut out);
+    if tree.root_node().has_error() || slice.len() < source.len() {
+        if tree.root_node().has_error() && out.syntax_error_count == 0 {
+            out.syntax_error_count = 1;
+        }
+        recover_broken_lines(source, lang, &mut out);
+    }
     out
 }
 
@@ -159,10 +181,58 @@ fn extract_string_literals(node: Node, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
-fn walk_node(node: Node, src: &[u8], lang: SupportedLang, out: &mut ParsedFile) {
+fn walk_node(
+    node: Node,
+    src: &[u8],
+    lang: SupportedLang,
+    started: &Instant,
+    visited: &mut usize,
+    out: &mut ParsedFile,
+) {
+    *visited += 1;
+    if *visited % 4096 == 0 && started.elapsed().as_millis() > 500 {
+        return;
+    }
+
     let kind = node.kind();
+    if kind == "ERROR" || node.is_missing() {
+        out.syntax_error_count += 1;
+    }
+
     let line_start = node.start_position().row + 1;
     let line_end = node.end_position().row + 1;
+
+    if matches!(kind, "namespace_declaration" | "file_scoped_namespace_declaration") {
+        if let Some(ns_node) = node.child_by_field_name("name") {
+            let ns = node_text(ns_node, src).trim();
+            if !ns.is_empty() && !out.namespaces.iter().any(|x| x == ns) {
+                out.namespaces.push(ns.to_string());
+            }
+        }
+    }
+
+    if lang == SupportedLang::CSharp {
+        if kind == "object_creation_expression" {
+            if let Some(t) = node.child_by_field_name("type") {
+                push_type_ref(node_text(t, src), &mut out.type_refs);
+            }
+        } else if kind == "variable_declaration" {
+            if let Some(t) = node.child_by_field_name("type") {
+                push_type_ref(node_text(t, src), &mut out.type_refs);
+            }
+        } else if matches!(kind, "field_declaration" | "parameter" | "base_list") {
+            let mut c = node.walk();
+            for ch in node.children(&mut c) {
+                if matches!(ch.kind(), "identifier" | "type_identifier" | "qualified_name" | "generic_name") {
+                    push_type_ref(node_text(ch, src), &mut out.type_refs);
+                } else if ch.kind() == "variable_declaration" {
+                    if let Some(t) = ch.child_by_field_name("type") {
+                        push_type_ref(node_text(t, src), &mut out.type_refs);
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Symbol definitions
     let sym_kind = match kind {
@@ -259,8 +329,176 @@ fn walk_node(node: Node, src: &[u8], lang: SupportedLang, out: &mut ParsedFile) 
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_node(child, src, lang, out);
+        walk_node(child, src, lang, started, visited, out);
     }
+}
+
+fn push_type_ref(raw: &str, out: &mut Vec<String>) {
+    let clean = raw
+        .split('<')
+        .next()
+        .unwrap_or(raw)
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    if clean.len() < 2 || out.len() >= 128 {
+        return;
+    }
+    if matches!(
+        clean,
+        "int" | "string" | "bool" | "void" | "var" | "object" | "decimal" | "double" | "float" | "long" | "byte" | "char"
+    ) {
+        return;
+    }
+    if clean.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && !out.iter().any(|x| x == clean)
+    {
+        out.push(clean.to_string());
+    }
+}
+
+fn recover_broken_lines(source: &str, lang: SupportedLang, out: &mut ParsedFile) {
+    let seen_syms: HashSet<String> = out.symbols.iter().map(|s| s.name.clone()).collect();
+    let mut extra_syms = seen_syms;
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if lang == SupportedLang::CSharp {
+            if let Some(rest) = trimmed.strip_prefix("using ") {
+                if let Some(ns) = rest.split(';').next() {
+                    let ns_clean = ns.trim();
+                    if !ns_clean.is_empty()
+                        && !ns_clean.contains('(')
+                        && !out.raw_imports.iter().any(|x| x == ns_clean)
+                    {
+                        out.raw_imports.push(ns_clean.to_string());
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("namespace ") {
+                let ns = rest
+                    .split(|c: char| c == '{' || c == ';' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !ns.is_empty() && !out.namespaces.iter().any(|x| x == ns) {
+                    out.namespaces.push(ns.to_string());
+                }
+            }
+            for kw in ["class ", "interface ", "struct ", "enum "] {
+                if let Some(pos) = trimmed.find(kw) {
+                    let before_ok = pos == 0 || trimmed.as_bytes()[pos - 1].is_ascii_whitespace();
+                    if before_ok {
+                        let after = &trimmed[pos + kw.len()..];
+                        let name = after
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or("");
+                        if !name.is_empty()
+                            && out.symbols.len() < 128
+                            && extra_syms.insert(name.to_string())
+                        {
+                            let sk = match kw {
+                                "interface " => SymbolKind::Interface,
+                                "struct " => SymbolKind::Struct,
+                                "enum " => SymbolKind::Enum,
+                                _ => SymbolKind::Class,
+                            };
+                            out.symbols.push(SymbolNode {
+                                name: name.to_string(),
+                                kind: sk,
+                                line_start: idx + 1,
+                                line_end: idx + 1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_csharp_designer_refs(source: &str) -> Vec<String> {
+    let parsed = parse_file_ast(SupportedLang::CSharp, source);
+    let mut refs = parsed.type_refs;
+    for imp in parsed.raw_imports {
+        if !refs.contains(&imp) {
+            refs.push(imp);
+        }
+    }
+    refs
+}
+
+/// Resolves C# dependencies via Namespace + Type-name semantic heuristic when Roslyn is unavailable.
+pub fn resolve_csharp_namespace_heuristic(
+    files: &[FileNode],
+    file_namespaces: &[Vec<String>],
+    file_raw_imports: &[Vec<String>],
+    file_type_refs: &[Vec<String>],
+) -> Vec<(FileId, FileId, String)> {
+    let mut ns_and_type_to_file: HashMap<(String, String), FileId> = HashMap::new();
+    let mut type_only_to_files: HashMap<String, Vec<FileId>> = HashMap::new();
+
+    for (fid, f) in files.iter().enumerate() {
+        if f.language != "csharp" {
+            continue;
+        }
+        let nss = &file_namespaces[fid];
+        for sym in &f.symbols {
+            if matches!(
+                sym.kind,
+                SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct | SymbolKind::Enum
+            ) {
+                type_only_to_files
+                    .entry(sym.name.clone())
+                    .or_default()
+                    .push(fid);
+                for ns in nss {
+                    ns_and_type_to_file
+                        .entry((ns.clone(), sym.name.clone()))
+                        .or_insert(fid);
+                }
+            }
+        }
+    }
+
+    let mut edges = Vec::new();
+    let mut seen: HashSet<(FileId, FileId)> = HashSet::new();
+
+    for (from_id, f) in files.iter().enumerate() {
+        if f.language != "csharp" {
+            continue;
+        }
+        let mut active_nss: Vec<&str> = file_namespaces[from_id].iter().map(String::as_str).collect();
+        for imp in &file_raw_imports[from_id] {
+            active_nss.push(imp.as_str());
+        }
+
+        for tref in &file_type_refs[from_id] {
+            let mut matched: Option<FileId> = None;
+            for ns in &active_nss {
+                if let Some(&tid) = ns_and_type_to_file.get(&(ns.to_string(), tref.clone())) {
+                    if tid != from_id {
+                        matched = Some(tid);
+                        break;
+                    }
+                }
+            }
+            if matched.is_none() {
+                if let Some(cands) = type_only_to_files.get(tref) {
+                    if cands.len() == 1 && cands[0] != from_id {
+                        matched = Some(cands[0]);
+                    }
+                }
+            }
+            if let Some(to_id) = matched {
+                if seen.insert((from_id, to_id)) {
+                    edges.push((from_id, to_id, tref.clone()));
+                }
+            }
+        }
+    }
+
+    edges
 }
 
 fn clean_dotted_import(stmt: &str) -> Option<String> {
@@ -366,4 +604,68 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     }
     parts.push(&s[start..]);
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn p3_r2_recovers_symbols_and_imports_from_broken_csharp_syntax() {
+        let broken = r#"
+using Soft.Data;
+using Soft.Common;
+namespace Soft.Process {
+#if LEGACY_BROKEN
+    public void BrokenMethod( {
+#endif
+    public class OrderProcessor {
+        public void Process() {}
+    }
+}
+"#;
+        let parsed = parse_file_ast(SupportedLang::CSharp, broken);
+        assert!(parsed.syntax_error_count > 0);
+        assert!(parsed.raw_imports.iter().any(|u| u == "Soft.Data"));
+        assert!(parsed.symbols.iter().any(|s| s.name == "OrderProcessor"));
+    }
+
+    #[test]
+    fn p3_r5_resolves_csharp_namespace_and_type_refs_without_roslyn() {
+        let repo_src = "namespace Soft.Data { public class OrderRepo {} }\n";
+        let svc_src = "using Soft.Data;\nnamespace Soft.App { public class OrderService { private OrderRepo _repo; public void Run() { var r = new OrderRepo(); } } }\n";
+
+        let p_repo = parse_file_ast(SupportedLang::CSharp, repo_src);
+        let p_svc = parse_file_ast(SupportedLang::CSharp, svc_src);
+
+        let files = vec![
+            FileNode {
+                id: 0,
+                rel_path: "Data/RepositoryFile.cs".into(),
+                abs_path: PathBuf::from("Data/RepositoryFile.cs"),
+                language: "csharp".into(),
+                mtime_ms: 1,
+                symbols: p_repo.symbols,
+                ..Default::default()
+            },
+            FileNode {
+                id: 1,
+                rel_path: "App/OrderService.cs".into(),
+                abs_path: PathBuf::from("App/OrderService.cs"),
+                language: "csharp".into(),
+                mtime_ms: 1,
+                symbols: p_svc.symbols,
+                ..Default::default()
+            },
+        ];
+
+        let edges = resolve_csharp_namespace_heuristic(
+            &files,
+            &[p_repo.namespaces, p_svc.namespaces],
+            &[p_repo.raw_imports, p_svc.raw_imports],
+            &[p_repo.type_refs, p_svc.type_refs],
+        );
+        assert_eq!(edges, vec![(1, 0, "OrderRepo".to_string())]);
+    }
 }

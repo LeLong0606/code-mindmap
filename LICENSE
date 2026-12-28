@@ -1,0 +1,70 @@
+# PolyForm Noncommercial License 1.0.0
+
+<https://polyformproject.org/licenses/noncommercial/1.0.0>
+
+Licensor: LeLong0606 (`https://github.com/LeLong0606/code-mindmap`)  
+SPDX-License-Identifier: `PolyForm-Noncommercial-1.0.0`
+
+## Acceptance
+
+In order to receive this license, you must agree to its rules. The rules of this license are both obligations under that agreement and conditions to your license. You must not do anything with this software that triggers a rule that you cannot or will not follow.
+
+## Purpose
+
+This license allows you to use the software for noncommercial purposes for free.
+
+## Permitted Purpose
+
+You may use this software for any noncommercial purpose.
+
+## Noncommercial Purposes
+
+A noncommercial purpose is any purpose that is not primarily intended for or directed toward commercial advantage or monetary compensation. Using the software to learn, conduct academic research, contribute to open-source projects, evaluate architecture on personal or non-profit codebases, or inspect non-monetized software is a permitted noncommercial purpose.
+
+Using, redistributing, modifying, rewriting, wrapping, or repackaging this software to sell, license, distribute as a paid product or paid SaaS, or otherwise gain commercial advantage or monetary compensation is **not** a permitted purpose under this license without a separate commercial agreement from the Licensor.
+
+## Copyright License
+
+The licensor grants you a copyright license for the software to do everything you might otherwise infringe under copyright law while using the software for a permitted purpose.
+
+## Notices
+
+You must ensure that anyone who gets a copy of any part of this software from you also gets a copy of these terms or the URL for them above, as well as copies of any plain-text lines beginning with `Required Notice:` that the licensor provided with the software. For example:
+
+> Required Notice: Copyright (c) 2026 LeLong0606 (https://github.com/LeLong0606/code-mindmap). Licensed under the PolyForm Noncommercial License 1.0.0. Third-party attributions are listed in THIRD_PARTY_NOTICES.md.
+
+## Patent License
+
+The licensor grants you a patent license for the software that covers patent claims the licensor can license, or becomes able to license, that you would infringe by using the software for a permitted purpose.
+
+## Fair Use
+
+You may have "fair use" rights for the software under the law. These terms do not limit them.
+
+## No Other Rights
+
+These terms do not allow you to sublicense or transfer any of your licenses to anyone else, or prevent the licensor from granting licenses to anyone else. These terms do not imply any other licenses.
+
+## Patent Defense
+
+If you make any written claim that the software infringes or contributes to infringement of any patent, your patent license for the software granted under these terms ends immediately. If your company makes such a claim, your patent license ends immediately for work on behalf of your company.
+
+## Violations
+
+The first time you are notified in writing that you have violated any of these rules, or done anything with the software not covered by your licenses, your licenses can nonetheless continue if you come into full compliance with these terms, and take practical steps to correct past violations, within 32 days of receiving notice. Otherwise, your licenses end immediately.
+
+## No Liability
+
+***As far as the law allows, the software comes as is, without any warranty or condition, and the licensor will not be liable to you for any damages arising out of these terms or the use or nature of the software, under any kind of legal claim.***
+
+## Definitions
+
+The **licensor** is the individual or entity offering these terms, and the **software** is the software the licensor makes available under these terms.
+
+**You** refers to the individual or entity agreeing to these terms.
+
+**Your company** is any legal entity, sole proprietorship, or other kind of organization that you work for, plus all organizations that have control over, are under the control of, or are under common control with that organization. **Control** means ownership of substantially all the assets of an entity, or the power to direct its management and policies by vote, contract, or otherwise. Control can be direct or indirect.
+
+**Your licenses** are all the licenses granted to you for the software under these terms.
+
+**Use** means anything you do with the software requiring one of your licenses.

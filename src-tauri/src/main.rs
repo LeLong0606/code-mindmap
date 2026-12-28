@@ -3,11 +3,15 @@
 mod bridge;
 mod graph;
 mod indexer;
+mod license;
+mod mcp;
+mod storage;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crossbeam_channel::{unbounded, Sender};
 use serde::Serialize;
@@ -16,13 +20,22 @@ use tauri::{Emitter, Manager, State};
 use bridge::{
     default_ale_meta_path, spawn_bridge_thread, BridgeMsg, BridgeStatusPayload, LiveFileEvent,
 };
-use graph::{CodeGraph, FileId, FileNode, SymbolNode};
+use graph::{
+    build_cluster_graph, compute_dsm_matrix, compute_layered_layout, encode_binary_graph,
+    flatten_workspace_tree, model::WorkspaceHealthPayload, ClusterGraphPayload, CodeGraph,
+    DsmMatrixPayload, FileId, FileNode, SymbolNode, WorkspaceTreeRow,
+};
+use license::{
+    current_machine_hwid, evaluate_license_gate, now_unix_secs, verify_license_token,
+    LicenseStatus, EMBEDDED_PUBLIC_KEY_BYTES,
+};
+use storage::sqlite::SqliteIndexStore;
 use indexer::roslyn::{
     find_dotnet_target, load_roslyn_cache, merge_roslyn_edges, roslyn_cache_key,
     run_roslyn_sidecar, save_roslyn_cache,
 };
 use indexer::watcher::{start_workspace_watcher, WorkspaceWatcher};
-use indexer::{index_workspace, IndexProgress};
+use indexer::IndexProgress;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +66,9 @@ struct FileNodePayload {
     symbols: Vec<SymbolPayload>,
     import_count: usize,
     used_by_count: usize,
+    is_god_file: bool,
+    syntax_error_count: usize,
+    has_designer_merged: bool,
 }
 
 fn to_file_payload(g: &CodeGraph, f: &FileNode) -> FileNodePayload {
@@ -65,6 +81,9 @@ fn to_file_payload(g: &CodeGraph, f: &FileNode) -> FileNodePayload {
         symbols: f.symbols.iter().take(12).map(SymbolPayload::from).collect(),
         import_count,
         used_by_count,
+        is_god_file: f.is_god_file,
+        syntax_error_count: f.syntax_error_count,
+        has_designer_merged: f.has_designer_merged,
     }
 }
 
@@ -183,13 +202,100 @@ struct SymbolRefPayload {
 }
 
 struct AppState {
-    graph: Mutex<CodeGraph>,
+    graph: Arc<RwLock<CodeGraph>>,
     recent_folders: Mutex<Vec<String>>,
     bridge_path_tx: Sender<PathBuf>,
     bridge_meta_path: Mutex<String>,
     bridge_status: Mutex<BridgeStatusPayload>,
     workspace_gen: Arc<AtomicU64>,
+    workspace_publish_lock: Mutex<()>,
+    indexer_lock: Arc<Mutex<()>>,
+    active_root: Mutex<Option<PathBuf>>,
     watcher: Mutex<Option<WorkspaceWatcher>>,
+    license: Mutex<Option<license::LicenseStatus>>,
+}
+
+fn handle_workspace_fs_events(
+    app: &tauri::AppHandle,
+    graph: &Arc<RwLock<CodeGraph>>,
+    generation: &Arc<AtomicU64>,
+    current_gen: u64,
+    update_root: &Path,
+    event_root: &str,
+    events: Vec<LiveFileEvent>,
+) {
+    if generation.load(Ordering::SeqCst) != current_gen {
+        let active_root = app
+            .state::<AppState>()
+            .active_root
+            .lock()
+            .ok()
+            .and_then(|root| root.clone());
+        if active_root.as_deref() == Some(update_root) {
+            let mut seen_paths = HashSet::new();
+            for event in events.into_iter().rev() {
+                if seen_paths.insert(event.rel_path.clone()) {
+                    let _ = app.emit(
+                        "workspace-reindex-required",
+                        WorkspaceReindexRequiredPayload {
+                            root: event_root.to_string(),
+                            changed_path: event.rel_path,
+                        },
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    for event in &events {
+        let file_id = graph
+            .read()
+            .ok()
+            .and_then(|g| g.file_by_rel_path(&event.rel_path));
+        let _ = app.emit(
+            "ale-live-event",
+            LiveEventWithId {
+                file_id,
+                event: event.clone(),
+            },
+        );
+    }
+
+    let mut seen_paths = HashSet::new();
+    for event in events.into_iter().rev() {
+        let changed_path = event.rel_path;
+        if !seen_paths.insert(changed_path.clone()) {
+            continue;
+        }
+        if event.action == "edit" {
+            let result = graph
+                .write()
+                .map_err(|_| "graph lock poisoned".to_string())
+                .and_then(|mut graph| {
+                    if generation.load(Ordering::SeqCst) != current_gen {
+                        return Ok(true);
+                    }
+                    indexer::try_update_file_without_graph_changes(
+                        update_root,
+                        &changed_path,
+                        &mut graph,
+                    )
+                });
+            match result {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => eprintln!("Incremental update for {changed_path} failed: {err}"),
+            }
+        }
+        let _ = app.emit(
+            "workspace-reindex-required",
+            WorkspaceReindexRequiredPayload {
+                root: event_root.to_string(),
+                changed_path,
+            },
+        );
+    }
 }
 
 fn recent_file_path() -> PathBuf {
@@ -218,6 +324,22 @@ fn pick_folder() -> Option<String> {
     rfd::FileDialog::new()
         .pick_folder()
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn save_markdown_cmd(default_name: String, content: String) -> Result<Option<String>, String> {
+    let picked = rfd::FileDialog::new()
+        .set_file_name(&default_name)
+        .add_filter("Markdown", &["md"])
+        .save_file();
+    match picked {
+        Some(path) => {
+            std::fs::write(&path, content)
+                .map_err(|e| format!("Failed to write file: {}", e))?;
+            Ok(Some(path.to_string_lossy().to_string()))
+        }
+        None => Ok(None),
+    }
 }
 
 #[tauri::command]
@@ -251,14 +373,135 @@ struct GraphEnrichedPayload {
     from_cache: bool,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceReindexRequiredPayload {
+    root: String,
+    changed_path: String,
+}
+
+fn persist_graph_edges(graph: &CodeGraph) -> Result<(), String> {
+    let rows = graph
+        .imports
+        .values()
+        .flatten()
+        .filter_map(|edge| {
+            let from = graph.files.get(edge.from_file)?;
+            let to = graph.files.get(edge.to_file)?;
+            let kind = match edge.kind {
+                graph::EdgeKind::Import => "import",
+                graph::EdgeKind::Call => "call",
+                graph::EdgeKind::Inherit => "inherit",
+            };
+            Some((
+                from.rel_path.clone(),
+                to.rel_path.clone(),
+                kind.to_string(),
+                edge.symbol_hint.clone(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let db_path = SqliteIndexStore::db_path_for_root(&graph.root);
+    SqliteIndexStore::open(&db_path)?.replace_edges(&rows)
+}
+
 #[tauri::command]
 async fn index_workspace_cmd(
     path: String,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceSummaryPayload, String> {
-    let current_gen = state.workspace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    index_workspace_impl(path, Vec::new(), app, state).await
+}
+
+#[tauri::command]
+async fn refresh_workspace_cmd(
+    path: String,
+    changed_paths: Vec<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSummaryPayload, String> {
+    index_workspace_impl(path, changed_paths, app, state).await
+}
+
+async fn index_workspace_impl(
+    path: String,
+    changed_paths: Vec<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSummaryPayload, String> {
+    let requested_root = PathBuf::from(&path);
+    let requested_root = fs::canonicalize(&requested_root).unwrap_or(requested_root);
+    let current_gen = {
+        let _publish_guard = state
+            .workspace_publish_lock
+            .lock()
+            .map_err(|_| "workspace publish lock poisoned".to_string())?;
+        let current_gen = state.workspace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut active_root = state
+            .active_root
+            .lock()
+            .map_err(|_| "active root lock poisoned".to_string())?;
+        *active_root = Some(requested_root.clone());
+        current_gen
+    };
+    let force_roslyn_refresh = changed_paths.iter().any(|changed_path| {
+        Path::new(changed_path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("cs"))
+    });
+
+    let pending_watcher_events = Arc::new(Mutex::new(Some(Vec::<LiveFileEvent>::new())));
+    let app_watch = app.clone();
+    let update_root = requested_root.clone();
+    let event_root = path.clone();
+    let graph_for_watch = Arc::clone(&state.graph);
+    let generation_for_watch = Arc::clone(&state.workspace_gen);
+    let process_event: Arc<dyn Fn(Vec<LiveFileEvent>) + Send + Sync> = {
+        let app_watch = app_watch.clone();
+        let graph_for_watch = Arc::clone(&graph_for_watch);
+        let generation_for_watch = Arc::clone(&generation_for_watch);
+        let update_root = update_root.clone();
+        let event_root = event_root.clone();
+        Arc::new(move |events| {
+            handle_workspace_fs_events(
+                &app_watch,
+                &graph_for_watch,
+                &generation_for_watch,
+                current_gen,
+                &update_root,
+                &event_root,
+                events,
+            );
+        })
+    };
+    let pending_for_watch = Arc::clone(&pending_watcher_events);
+    let process_event_for_watch = Arc::clone(&process_event);
+    let new_watcher = match start_workspace_watcher(requested_root.clone(), move |events| {
+        let mut pending = match pending_for_watch.lock() {
+            Ok(pending) => pending,
+            Err(_) => {
+                eprintln!("Pending watcher event lock poisoned");
+                process_event_for_watch(events);
+                return;
+            }
+        };
+        if let Some(pending_events) = pending.as_mut() {
+            pending_events.extend(events);
+            return;
+        }
+        drop(pending);
+        process_event_for_watch(events);
+    }) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            eprintln!("Failed to start workspace watcher: {err}");
+            None
+        }
+    };
+
     let path_clone = path.clone();
+    let invalidated_paths = changed_paths.into_iter().collect::<HashSet<_>>();
     let (prog_tx, prog_rx) = unbounded::<IndexProgress>();
     let app_for_prog = app.clone();
     let relay_handle = std::thread::spawn(move || {
@@ -280,14 +523,35 @@ async fn index_workspace_cmd(
         }
     });
 
-    let g = tauri::async_runtime::spawn_blocking(move || {
+    let workspace_gen = Arc::clone(&state.workspace_gen);
+    let indexer_lock = Arc::clone(&state.indexer_lock);
+    let indexed = tauri::async_runtime::spawn_blocking(move || {
+        let _indexer_guard = indexer_lock
+            .lock()
+            .map_err(|_| "indexer lock poisoned".to_string())?;
+        if workspace_gen.load(Ordering::SeqCst) != current_gen {
+            return Err("Workspace indexing superseded by a newer request".to_string());
+        }
         let root = PathBuf::from(&path_clone);
-        index_workspace(&root, Some(&prog_tx))
+        indexer::index_workspace_with_invalidated_paths(&root, Some(&prog_tx), &invalidated_paths)
     })
     .await
-    .map_err(|e| format!("Indexer task failed: {e}"))??;
+    .map_err(|e| format!("Indexer task failed: {e}"))?;
 
     let _ = relay_handle.join();
+    let g = indexed?;
+
+    let publish_guard = state
+        .workspace_publish_lock
+        .lock()
+        .map_err(|_| "workspace publish lock poisoned".to_string())?;
+    if state.workspace_gen.load(Ordering::SeqCst) != current_gen {
+        return Err("Workspace indexing superseded by a newer request".to_string());
+    }
+    let indexer_guard = state
+        .indexer_lock
+        .lock()
+        .map_err(|_| "indexer lock poisoned".to_string())?;
 
     let root = PathBuf::from(&path);
     if let Ok(mut recents) = state.recent_folders.lock() {
@@ -300,9 +564,14 @@ async fn index_workspace_cmd(
 
     if let Some(ref target) = dotnet_target {
         let key = roslyn_cache_key(target, &g.files);
-        if let Some(cached) = load_roslyn_cache(&g.root, key) {
-            merge_roslyn_edges(&mut g, &cached);
-            roslyn_cache_hit = true;
+        if !force_roslyn_refresh {
+            if let Some(cached) = load_roslyn_cache(&g.root, key) {
+                merge_roslyn_edges(&mut g, &cached);
+                roslyn_cache_hit = true;
+                if let Err(err) = persist_graph_edges(&g) {
+                    eprintln!("Failed to persist cached Roslyn edges: {err}");
+                }
+            }
         }
     }
 
@@ -327,26 +596,27 @@ async fn index_workspace_cmd(
         Vec::new()
     };
 
-    if let Ok(mut guard) = state.graph.lock() {
-        *guard = g;
-    }
+    let mut graph_guard = state
+        .graph
+        .write()
+        .map_err(|_| "graph lock poisoned".to_string())?;
+    let mut watcher_guard = state
+        .watcher
+        .lock()
+        .map_err(|_| "watcher lock poisoned".to_string())?;
+    *graph_guard = g;
+    *watcher_guard = new_watcher;
+    drop(watcher_guard);
+    drop(graph_guard);
+    drop(indexer_guard);
+    drop(publish_guard);
 
-    // Start built-in zero-config file watcher for live CRUD pulses
-    let app_watch = app.clone();
-    let watch_root = canon_root.clone();
-    if let Ok(w) = start_workspace_watcher(watch_root, move |ev| {
-        let file_id = app_watch
-            .state::<AppState>()
-            .graph
-            .lock()
-            .ok()
-            .and_then(|g| g.file_by_rel_path(&ev.rel_path));
-        let _ = app_watch.emit("ale-live-event", LiveEventWithId { file_id, event: ev });
-    }) {
-        if let Ok(mut wg) = state.watcher.lock() {
-            *wg = Some(w);
-        }
-    }
+    let queued_events = pending_watcher_events
+        .lock()
+        .map_err(|_| "pending watcher event lock poisoned".to_string())?
+        .take()
+        .unwrap_or_default();
+    process_event(queued_events);
 
     if let Some(target) = dotnet_target {
         if roslyn_cache_hit {
@@ -385,13 +655,17 @@ async fn index_workspace_cmd(
                         save_roslyn_cache(&canon_root, key, &output);
                         let new_edge_count = {
                             let st = app_bg.state::<AppState>();
-                            let Ok(mut guard) = st.graph.lock() else {
+                            let Ok(mut guard) = st.graph.write() else {
                                 return;
                             };
                             if gen_arc.load(Ordering::SeqCst) != current_gen {
                                 return;
                             }
-                            merge_roslyn_edges(&mut guard, &output)
+                            let new_edge_count = merge_roslyn_edges(&mut guard, &output);
+                            if let Err(err) = persist_graph_edges(&guard) {
+                                eprintln!("Failed to persist Roslyn edges: {err}");
+                            }
+                            new_edge_count
                         };
                         let _ = app_bg.emit(
                             "graph-enriched",
@@ -451,7 +725,7 @@ fn get_node_neighbors(
     file_id: FileId,
     state: State<AppState>,
 ) -> Result<NodeNeighborsPayload, String> {
-    let guard = state.graph.lock().map_err(|_| "graph lock poisoned")?;
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
     let f = guard
         .files
         .get(file_id)
@@ -502,8 +776,17 @@ fn get_node_neighbors(
 }
 
 #[tauri::command]
+fn get_file_id_by_path_cmd(rel_path: String, state: State<AppState>) -> Option<FileId> {
+    state
+        .graph
+        .read()
+        .ok()
+        .and_then(|graph| graph.file_by_rel_path(&rel_path))
+}
+
+#[tauri::command]
 fn search_graph(query: String, limit: usize, state: State<AppState>) -> Vec<SearchHitPayload> {
-    let Ok(guard) = state.graph.lock() else {
+    let Ok(guard) = state.graph.read() else {
         return Vec::new();
     };
     guard
@@ -522,7 +805,7 @@ fn read_file_content(
     file_id: FileId,
     state: State<AppState>,
 ) -> Result<FileContentPayload, String> {
-    let guard = state.graph.lock().map_err(|_| "graph lock poisoned")?;
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
     let f = guard
         .files
         .get(file_id)
@@ -562,7 +845,7 @@ fn compute_impact_cmd(
     max_nodes: usize,
     state: State<AppState>,
 ) -> Result<ImpactPayload, String> {
-    let guard = state.graph.lock().map_err(|_| "graph lock poisoned")?;
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
     let res = guard
         .compute_impact(file_id, max_depth, max_nodes)
         .ok_or_else(|| format!("Invalid file_id: {file_id}"))?;
@@ -606,7 +889,7 @@ fn find_shortest_path_cmd(
     to_id: FileId,
     state: State<AppState>,
 ) -> Result<Option<ShortestPathPayload>, String> {
-    let guard = state.graph.lock().map_err(|_| "graph lock poisoned")?;
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
     let Some(res) = guard.find_shortest_path(from_id, to_id) else {
         return Ok(None);
     };
@@ -629,7 +912,7 @@ fn find_shortest_path_cmd(
 
 #[tauri::command]
 fn get_full_graph_cmd(state: State<AppState>) -> Result<FullGraphPayload, String> {
-    let guard = state.graph.lock().map_err(|_| "graph lock poisoned")?;
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
     let nodes = guard
         .files
         .iter()
@@ -661,7 +944,7 @@ fn find_symbol_references_cmd(
     symbol_name: String,
     state: State<AppState>,
 ) -> Result<Vec<SymbolRefPayload>, String> {
-    let guard = state.graph.lock().map_err(|_| "graph lock poisoned")?;
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
     let refs = guard.find_symbol_references(file_id, &symbol_name, 50);
     Ok(refs
         .into_iter()
@@ -681,7 +964,7 @@ fn open_in_editor_cmd(
     state: State<AppState>,
 ) -> Result<(), String> {
     let abs_path = {
-        let guard = state.graph.lock().map_err(|_| "graph lock poisoned")?;
+        let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
         let f = guard
             .files
             .get(file_id)
@@ -732,11 +1015,133 @@ fn set_bridge_path(path: String, state: State<AppState>) -> Result<(), String> {
         .map_err(|e| format!("bridge channel closed: {e}"))
 }
 
+#[tauri::command]
+fn get_workspace_tree_cmd(
+    expanded_dirs: Vec<String>,
+    filter: Option<String>,
+    state: State<AppState>,
+) -> Result<Vec<WorkspaceTreeRow>, String> {
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
+    let set: HashSet<String> = expanded_dirs.into_iter().collect();
+    Ok(flatten_workspace_tree(&guard, &set, filter.as_deref()))
+}
+
+#[tauri::command]
+fn get_cluster_graph_cmd(
+    depth: Option<usize>,
+    state: State<AppState>,
+) -> Result<ClusterGraphPayload, String> {
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
+    Ok(build_cluster_graph(&guard, depth.unwrap_or(1)))
+}
+
+#[tauri::command]
+fn get_macro_layout_bin_cmd(
+    depth: Option<usize>,
+    state: State<AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
+    let cg = build_cluster_graph(&guard, depth.unwrap_or(1));
+    let mut id_map = std::collections::HashMap::with_capacity(cg.clusters.len());
+    let mut nodes_in = Vec::with_capacity(cg.clusters.len());
+    for (idx, c) in cg.clusters.iter().enumerate() {
+        let cid = idx as u32;
+        id_map.insert(c.id.clone(), cid);
+        let flags = u32::from(c.cycle_count > 0) | (u32::from(c.god_count > 0) << 1);
+        nodes_in.push((cid, 220.0f32, 72.0f32, flags));
+    }
+    let mut edges_in = Vec::with_capacity(cg.edges.len());
+    for e in &cg.edges {
+        if let (Some(&u), Some(&v)) = (id_map.get(&e.from_cluster), id_map.get(&e.to_cluster)) {
+            edges_in.push((u, v, e.weight as u32, u32::from(e.has_cycle)));
+        }
+    }
+    let (rects, layout_edges) = compute_layered_layout(&nodes_in, &edges_in);
+    let bytes = encode_binary_graph(&rects, &layout_edges);
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn get_dsm_matrix_cmd(
+    depth: Option<usize>,
+    state: State<AppState>,
+) -> Result<DsmMatrixPayload, String> {
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
+    Ok(compute_dsm_matrix(&guard, depth.unwrap_or(1)))
+}
+
+#[tauri::command]
+fn get_license_status_cmd(state: State<AppState>) -> LicenseStatus {
+    let file_count = state.graph.read().map(|g| g.files.len()).unwrap_or(0);
+    let active = state.license.lock().ok().and_then(|g| g.clone());
+    evaluate_license_gate(active.as_ref(), file_count)
+}
+
+#[tauri::command]
+fn activate_license_key_cmd(token: String, state: State<AppState>) -> Result<LicenseStatus, String> {
+    let hwid = current_machine_hwid();
+    let app_ver = env!("CARGO_PKG_VERSION");
+    let status = verify_license_token(
+        &token,
+        &EMBEDDED_PUBLIC_KEY_BYTES,
+        Some(&hwid),
+        app_ver,
+        now_unix_secs(),
+    )
+    .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = state.license.lock() {
+        *guard = Some(status.clone());
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_workspace_health_cmd(state: State<AppState>) -> Result<WorkspaceHealthPayload, String> {
+    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
+    Ok(guard.compute_workspace_health())
+}
+
+#[tauri::command]
+fn get_mcp_config_snippet_cmd(state: State<AppState>) -> Result<String, String> {
+    let root = state
+        .graph
+        .read()
+        .map_err(|_| "graph lock poisoned")?
+        .root
+        .to_string_lossy()
+        .to_string();
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "code-mindmap.exe".to_string());
+    let snippet = serde_json::json!({
+        "mcpServers": {
+            "code-mindmap": {
+                "command": exe,
+                "args": ["--mcp", root]
+            }
+        }
+    });
+    serde_json::to_string_pretty(&snippet).map_err(|e| e.to_string())
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--mcp") {
+        let ws = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if let Err(err) = mcp::run_mcp_stdio(&ws) {
+            eprintln!("MCP server error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let meta_path = default_ale_meta_path();
     let (path_tx, path_rx) = unbounded();
     let app_state = AppState {
-        graph: Mutex::new(CodeGraph::default()),
+        graph: Arc::new(RwLock::new(CodeGraph::default())),
         recent_folders: Mutex::new(load_recent_folders()),
         bridge_path_tx: path_tx,
         bridge_meta_path: Mutex::new(meta_path.to_string_lossy().into_owned()),
@@ -745,7 +1150,11 @@ fn main() {
             reason: Some("Connecting...".to_string()),
         }),
         workspace_gen: Arc::new(AtomicU64::new(0)),
+        workspace_publish_lock: Mutex::new(()),
+        indexer_lock: Arc::new(Mutex::new(())),
+        active_root: Mutex::new(None),
         watcher: Mutex::new(None),
+        license: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -765,7 +1174,7 @@ fn main() {
                     let file_id = handle
                         .state::<AppState>()
                         .graph
-                        .lock()
+                        .read()
                         .ok()
                         .and_then(|g| g.file_by_rel_path(&ev.rel_path));
                     let _ = handle.emit("ale-live-event", LiveEventWithId { file_id, event: ev });
@@ -775,9 +1184,12 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             pick_folder,
+            save_markdown_cmd,
             get_recent_folders,
             index_workspace_cmd,
+            refresh_workspace_cmd,
             get_node_neighbors,
+            get_file_id_by_path_cmd,
             search_graph,
             read_file_content,
             get_bridge_state,
@@ -787,6 +1199,14 @@ fn main() {
             get_full_graph_cmd,
             find_symbol_references_cmd,
             open_in_editor_cmd,
+            get_workspace_tree_cmd,
+            get_cluster_graph_cmd,
+            get_macro_layout_bin_cmd,
+            get_dsm_matrix_cmd,
+            get_license_status_cmd,
+            activate_license_key_cmd,
+            get_workspace_health_cmd,
+            get_mcp_config_snippet_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Code MindMap");

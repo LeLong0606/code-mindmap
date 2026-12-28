@@ -1,5 +1,5 @@
-import { memo, useEffect } from 'react';
-import { Handle, Position, useStore, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
+import { memo } from 'react';
+import { Handle, Position, useStore, type NodeProps } from '@xyflow/react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { FileNodeInfo, SymbolInfo } from '../types.ts';
 
@@ -58,7 +58,7 @@ const ACTION_COLORS: Record<string, string> = {
   delete: '#F87171',
 };
 
-export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & { data: MindMapNodeData }) {
+export const MindMapNode = memo(function MindMapNode({ data }: NodeProps & { data: MindMapNodeData }) {
   const {
     file,
     isFocus,
@@ -73,13 +73,8 @@ export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & {
     liveAction,
     liveProvider,
   } = data;
-  const updateNodeInternals = useUpdateNodeInternals();
   const isMacroZoom = useStore((s) => s.transform[2] < 0.45);
   const macroMode = Boolean(showAllSymbols && isMacroZoom);
-
-  useEffect(() => {
-    updateNodeInternals(id);
-  }, [id, isFocus, showAllSymbols, macroMode, file.symbols.length, file.usedByCount, file.importCount, updateNodeInternals]);
   const parts = file.relPath.split('/');
   const fileName = parts.pop() ?? file.relPath;
   const dirPart = parts.join('/') || '.';
@@ -98,7 +93,7 @@ export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & {
 
   return (
     <div
-      className={`node-enter relative w-[276px] rounded-xl border transition-all duration-200 select-none hover:opacity-100 ${crudClass}`}
+      className={`node-enter relative w-[276px] rounded-xl border transition-[opacity,border-color] duration-150 select-none hover:opacity-100 ${crudClass}`}
       style={{
         opacity: isDimmed && !liveAction ? 0.45 : 1,
         background: isFocus ? 'var(--bg-elevated)' : 'var(--bg-surface)',
@@ -164,16 +159,38 @@ export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & {
         </div>
       )}
 
-      {/* Cycle / Hub badge */}
-      {!liveAction && (isCycle || isHub) && (
-        <div
-          className="font-mono-code absolute -top-2.5 right-2.5 rounded-full px-2 py-0.5 text-[10px] font-bold tracking-wide shadow"
-          style={{
-            background: isCycle ? '#F87171' : '#FBBF24',
-            color: '#111827',
-          }}
-        >
-          {isCycle ? 'CYCLE' : 'HUB'}
+      {/* Cycle / Hub / Dirty-code badges */}
+      {!liveAction && (isCycle || isHub || file.isGodFile || (file.syntaxErrorCount ?? 0) > 0) && (
+        <div className="font-mono-code absolute -top-2.5 right-2.5 flex items-center gap-1">
+          {(isCycle || isHub) && (
+            <span
+              className="rounded-full px-2 py-0.5 text-[10px] font-bold tracking-wide shadow"
+              style={{
+                background: isCycle ? '#F87171' : '#FBBF24',
+                color: '#111827',
+              }}
+            >
+              {isCycle ? 'CYCLE' : 'HUB'}
+            </span>
+          )}
+          {file.isGodFile && (
+            <span
+              className="rounded-full px-1.5 py-0.5 text-[9.5px] font-bold tracking-wide shadow"
+              style={{ background: '#C084FC', color: '#111827' }}
+              title="God file (>2 MB)"
+            >
+              GOD
+            </span>
+          )}
+          {(file.syntaxErrorCount ?? 0) > 0 && (
+            <span
+              className="rounded-full px-1.5 py-0.5 text-[9.5px] font-bold tracking-wide shadow"
+              style={{ background: '#FB923C', color: '#111827' }}
+              title={`${file.syntaxErrorCount} syntax recovery warning(s)`}
+            >
+              SYNTAX
+            </span>
+          )}
         </div>
       )}
 
@@ -214,11 +231,20 @@ export const MindMapNode = memo(function MindMapNode({ id, data }: NodeProps & {
         </div>
 
         <div
-          className="font-mono-code mt-0.5 truncate text-[11px]"
+          className="font-mono-code mt-0.5 flex items-center gap-1.5 truncate text-[11px]"
           style={{ color: 'var(--text-muted)' }}
           title={dirPart}
         >
-          {dirPart}
+          <span className="truncate">{dirPart}</span>
+          {file.hasDesignerMerged && (
+            <span
+              className="shrink-0 rounded px-1 py-0 text-[9px] font-semibold"
+              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              title="WinForms .Designer.cs control refs merged"
+            >
+              +Designer
+            </span>
+          )}
         </div>
 
         {macroMode ? (
