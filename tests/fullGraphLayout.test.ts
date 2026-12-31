@@ -58,3 +58,35 @@ test('lays out a dense graph using every file without routing every edge', () =>
   assert.equal(result.edgeSections.size, 0);
   assert.ok([...result.positions.values()].every(({ x, y }) => Number.isFinite(x) && Number.isFinite(y)));
 });
+
+test('p5_subchunks_wide_layers_at_35_per_column', () => {
+  const files = Array.from({ length: 105 }, (_, i) => makeFile(i + 1));
+  const edges: ImpactEdgePayload[] = [];
+  const { positions } = layoutLargeFullGraph(files, edges, () => 120, 1);
+
+  assert.equal(positions.size, 105);
+  const countsByX = new Map<number, number>();
+  for (const pos of positions.values()) {
+    countsByX.set(pos.x, (countsByX.get(pos.x) ?? 0) + 1);
+  }
+  assert.ok(countsByX.size >= 3, `expected at least 3 X-columns, got ${countsByX.size}`);
+  for (const [x, count] of countsByX) {
+    assert.ok(count <= 35, `column x=${x} has ${count} nodes (>35)`);
+  }
+
+  // Also verify star graph with 105 leaves in one BFS layer
+  const starFiles = Array.from({ length: 106 }, (_, i) => makeFile(i + 1));
+  const starEdges: ImpactEdgePayload[] = Array.from({ length: 105 }, (_, i) => ({
+    fromFile: 1,
+    toFile: i + 2,
+  }));
+  const starResult = layoutLargeFullGraph(starFiles, starEdges, () => 120, 1);
+  assert.equal(starResult.positions.size, 106);
+  const starCountsByX = new Map<number, number>();
+  for (const pos of starResult.positions.values()) {
+    starCountsByX.set(pos.x, (starCountsByX.get(pos.x) ?? 0) + 1);
+  }
+  for (const [x, count] of starCountsByX) {
+    assert.ok(count <= 35, `star column x=${x} has ${count} nodes (>35)`);
+  }
+});

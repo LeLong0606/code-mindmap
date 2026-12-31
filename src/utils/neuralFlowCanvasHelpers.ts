@@ -46,17 +46,75 @@ export function computeZoomAtCursor(
   };
 }
 
+export function shouldAutoFitFlowCamera(params: {
+  nodeCount: number;
+  workspaceKey: string;
+  fittedWorkspaceKey: string | null;
+  fitRequestNonce: number;
+  lastFitRequestNonce: number;
+}): boolean {
+  if (params.nodeCount <= 0) {
+    return false;
+  }
+  if (params.workspaceKey !== params.fittedWorkspaceKey) {
+    return true;
+  }
+  return params.fitRequestNonce > 0 && params.fitRequestNonce !== params.lastFitRequestNonce;
+}
+
+export function shouldInitialViewportRefit(params: {
+  hasMeasuredViewport: boolean;
+  boxWidth: number;
+  boxHeight: number;
+  nodeCount: number;
+  userMovedCamera: boolean;
+}): boolean {
+  if (params.hasMeasuredViewport || params.userMovedCamera || params.nodeCount <= 0) {
+    return false;
+  }
+  return params.boxWidth > 0 && params.boxHeight > 0;
+}
+
+export function computeAdaptiveGridStep(
+  zoom: number,
+  cssW: number,
+  cssH: number,
+  baseStep = 36,
+  maxDots = 2500
+): number {
+  const safeZoom = Math.max(0.05, Number.isFinite(zoom) ? zoom : 1);
+  const safeW = Math.max(1, Number.isFinite(cssW) ? cssW : 1);
+  const safeH = Math.max(1, Number.isFinite(cssH) ? cssH : 1);
+  let step = baseStep;
+  for (let k = 0; k < 20; k += 1) {
+    const cols = Math.ceil(safeW / (step * safeZoom)) + 1;
+    const rows = Math.ceil(safeH / (step * safeZoom)) + 1;
+    if (cols * rows <= maxDots) {
+      return step;
+    }
+    step *= 2;
+  }
+  return step;
+}
+
 export function shouldRunAnimationLoop(params: {
   reducedMotion: boolean;
   cameraSettled: boolean;
   particleCount: number;
   activeLivePulseCount: number;
   documentHidden: boolean;
+  ambientPaused?: boolean;
 }): boolean {
   if (params.reducedMotion || params.documentHidden) {
     return false;
   }
-  return !params.cameraSettled || params.particleCount > 0 || params.activeLivePulseCount > 0;
+  if (!params.cameraSettled || params.activeLivePulseCount > 0) {
+    return true;
+  }
+  if (params.ambientPaused) {
+    return false;
+  }
+  return params.particleCount > 0;
 }
 
 export function formatNodeCardDisplay(

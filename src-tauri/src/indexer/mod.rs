@@ -19,7 +19,7 @@ use tree_sitter::Parser;
 use crate::graph::{CodeGraph, EdgeKind, FileId, FileNode, RefEdge, SymbolNode};
 use crate::storage::sqlite::{CachedFileRecord, SqliteIndexStore};
 use lang::{
-    detect_language, parse_csharp_designer_refs, parse_file_ast_with_parser,
+    detect_language, parse_csharp_designer_refs_with_parser, parse_file_ast_with_parser,
     resolve_csharp_namespace_heuristic, SupportedLang,
 };
 
@@ -35,6 +35,8 @@ struct CachedFileEntry {
     language: String,
     mtime_ms: u64,
     #[serde(default)]
+    designer_mtime_ms: u64,
+    #[serde(default)]
     is_god_file: bool,
     #[serde(default)]
     syntax_error_count: usize,
@@ -48,7 +50,7 @@ struct CachedFileEntry {
     type_refs: Vec<String>,
 }
 
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 8;
 
 pub(crate) fn decode_source_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -148,6 +150,7 @@ fn load_sqlite_entries(db_path: &Path) -> HashMap<String, CachedFileEntry> {
                     rel_path: r.rel_path,
                     language: r.language,
                     mtime_ms: r.mtime_ms,
+                    designer_mtime_ms: r.designer_mtime_ms,
                     is_god_file: r.is_god_file,
                     syntax_error_count: r.syntax_error_count,
                     has_designer_merged: r.has_designer_merged,
@@ -272,20 +275,38 @@ pub fn index_workspace_with_invalidated_paths(
     let mut designer_files = designer_sync.into_inner().unwrap_or_default();
     designer_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Coalesce *.Designer.cs control/type references by parent base path (e.g. UI/OrderForm.cs)
-    let mut designer_refs_by_parent: HashMap<String, Vec<String>> = HashMap::new();
-    for (drel, dabs) in &designer_files {
-        let lower = drel.to_ascii_lowercase();
-        if let Some(prefix) = lower.strip_suffix(".designer.cs") {
+    // Coalesce *.Designer.cs control/type references in parallel and track mtime for cache hits
+    let designer_parsed: Vec<(String, u64, Vec<String>)> = designer_files
+        .par_iter()
+        .map_init(Parser::new, |parser, (drel, dabs)| {
+            let lower = drel.to_ascii_lowercase();
+            let prefix = lower.strip_suffix(".designer.cs")?;
             let parent_key = format!("{prefix}.cs");
-            if let Ok(bytes) = fs::read(dabs) {
+            let d_mtime = fs::metadata(dabs).map(|m| file_mtime_ms(&m)).unwrap_or(0).max(1);
+            let refs = if let Ok((bytes, _)) =
+                crate::app_paths::read_file_prefix_capped(dabs, 2 * 1024 * 1024)
+            {
                 let src = decode_source_bytes(&bytes);
-                let refs = parse_csharp_designer_refs(&src);
-                if !refs.is_empty() {
-                    designer_refs_by_parent
-                        .entry(parent_key)
-                        .or_default()
-                        .extend(refs);
+                parse_csharp_designer_refs_with_parser(parser, &src)
+            } else {
+                Vec::new()
+            };
+            Some((parent_key, d_mtime, refs))
+        })
+        .flatten()
+        .collect();
+
+    let mut designer_refs_by_parent: HashMap<String, (u64, Vec<String>)> = HashMap::new();
+    for (parent_key, d_mtime, refs) in designer_parsed {
+        let entry = designer_refs_by_parent
+            .entry(parent_key)
+            .or_insert_with(|| (0, Vec::new()));
+        entry.0 = entry.0.wrapping_add(d_mtime);
+        if !refs.is_empty() {
+            let mut seen: HashSet<String> = entry.1.iter().cloned().collect();
+            for r in refs {
+                if seen.insert(r.clone()) {
+                    entry.1.push(r);
                 }
             }
         }
@@ -312,19 +333,23 @@ pub fn index_workspace_with_invalidated_paths(
                 }
             }
             let designer_key = rel_path.to_ascii_lowercase();
-            let extra_designer_refs = designer_refs_by_parent.get(&designer_key);
+            let extra_designer = designer_refs_by_parent.get(&designer_key);
+            let cur_designer_mtime_ms = extra_designer.map_or(0, |(dm, _)| *dm);
+            let has_designer_merged = extra_designer.is_some_and(|(_, refs)| !refs.is_empty());
             if let Some(hit) = prev_entries.get(&rel_path) {
                 if hit.mtime_ms == mtime_ms
+                    && hit.designer_mtime_ms == cur_designer_mtime_ms
                     && hit.language == lang.as_str()
                     && hit.is_god_file == is_god_file
-                    && extra_designer_refs.is_none()
-                    && !hit.has_designer_merged
+                    && hit.has_designer_merged == has_designer_merged
                     && !invalidated_paths.contains(&rel_path)
                 {
                     return (rel_path, abs_path, hit.clone());
                 }
             }
-            let bytes = fs::read(&abs_path).unwrap_or_default();
+            let bytes = crate::app_paths::read_file_prefix_capped(&abs_path, 2 * 1024 * 1024)
+                .map(|(b, _)| b)
+                .unwrap_or_default();
             let src = decode_source_bytes(&bytes);
             let mut ast = parse_file_ast_with_parser(parser, lang, &src);
             if lang == SupportedLang::CSharp {
@@ -332,14 +357,17 @@ pub fn index_workspace_with_invalidated_paths(
                     ast.raw_imports.push(sql_ref.target_name);
                 }
             }
-            let has_designer_merged = extra_designer_refs.is_some();
-            if let Some(drefs) = extra_designer_refs {
-                for r in drefs {
-                    if !ast.type_refs.contains(r) {
-                        ast.type_refs.push(r.clone());
-                    }
-                    if !ast.raw_imports.contains(r) {
-                        ast.raw_imports.push(r.clone());
+            if let Some((_, drefs)) = extra_designer {
+                if !drefs.is_empty() {
+                    let mut seen_types: HashSet<String> = ast.type_refs.iter().cloned().collect();
+                    let mut seen_imps: HashSet<String> = ast.raw_imports.iter().cloned().collect();
+                    for r in drefs {
+                        if seen_types.insert(r.clone()) {
+                            ast.type_refs.push(r.clone());
+                        }
+                        if seen_imps.insert(r.clone()) {
+                            ast.raw_imports.push(r.clone());
+                        }
                     }
                 }
             }
@@ -347,6 +375,7 @@ pub fn index_workspace_with_invalidated_paths(
                 rel_path: rel_path.clone(),
                 language: lang.as_str().to_string(),
                 mtime_ms,
+                designer_mtime_ms: cur_designer_mtime_ms,
                 is_god_file,
                 syntax_error_count: ast.syntax_error_count,
                 has_designer_merged,
@@ -358,29 +387,6 @@ pub fn index_workspace_with_invalidated_paths(
             (rel_path, abs_path, entry)
         })
         .collect();
-
-    if all_cached {
-        for (rel, _, entry) in &parsed {
-            if invalidated_paths.contains(rel)
-                || prev_entries
-                .get(rel)
-                .is_none_or(|p| {
-                    p.mtime_ms != entry.mtime_ms
-                        || p.language != entry.language
-                        || p.is_god_file != entry.is_god_file
-                        || p.syntax_error_count != entry.syntax_error_count
-                        || p.has_designer_merged != entry.has_designer_merged
-                        || p.symbols != entry.symbols
-                        || p.raw_imports != entry.raw_imports
-                        || p.namespaces != entry.namespaces
-                        || p.type_refs != entry.type_refs
-                })
-            {
-                all_cached = false;
-                break;
-            }
-        }
-    }
 
     let mut files = Vec::with_capacity(parsed.len());
     let mut path_to_id = HashMap::with_capacity(parsed.len());
@@ -412,10 +418,10 @@ pub fn index_workspace_with_invalidated_paths(
             syntax_error_count: entry.syntax_error_count,
             has_designer_merged: entry.has_designer_merged,
         });
-        if prev_entries
-            .get(&rel_path)
-            .is_none_or(|p| {
+        let is_dirty = invalidated_paths.contains(&rel_path)
+            || prev_entries.get(&rel_path).is_none_or(|p| {
                 p.mtime_ms != entry.mtime_ms
+                    || p.designer_mtime_ms != entry.designer_mtime_ms
                     || p.language != entry.language
                     || p.is_god_file != entry.is_god_file
                     || p.syntax_error_count != entry.syntax_error_count
@@ -424,12 +430,14 @@ pub fn index_workspace_with_invalidated_paths(
                     || p.raw_imports != entry.raw_imports
                     || p.namespaces != entry.namespaces
                     || p.type_refs != entry.type_refs
-            })
-        {
+            });
+        if is_dirty {
+            all_cached = false;
             dirty_records.push(CachedFileRecord {
                 rel_path,
                 language: entry.language,
                 mtime_ms: entry.mtime_ms,
+                designer_mtime_ms: entry.designer_mtime_ms,
                 is_god_file: entry.is_god_file,
                 syntax_error_count: entry.syntax_error_count,
                 has_designer_merged: entry.has_designer_merged,
@@ -440,17 +448,39 @@ pub fn index_workspace_with_invalidated_paths(
             });
         }
     }
+    let files_pruned = prev_entries.keys().any(|k| !path_to_id.contains_key(k));
+    if files_pruned {
+        all_cached = false;
+    }
 
-    // Build suffix lookup for module/class/header imports (e.g., Java/C#/PHP/Go/Rust)
+    // Build suffix lookup and mod.rs directory index for fast module/class/header resolution
+    let lower_rel_paths: Vec<String> = files
+        .iter()
+        .map(|f| f.rel_path.to_ascii_lowercase())
+        .collect();
     let mut stem_index: HashMap<String, Vec<FileId>> = HashMap::new();
+    let mut mod_dir_index: HashMap<String, Vec<FileId>> = HashMap::new();
     for f in &files {
-        let stem = Path::new(&f.rel_path)
+        let path = Path::new(&f.rel_path);
+        let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
         if !stem.is_empty() {
             stem_index.entry(stem).or_default().push(f.id);
+        }
+        if lower_rel_paths[f.id].ends_with("/mod.rs") || lower_rel_paths[f.id] == "mod.rs" {
+            if let Some(parent_name) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            {
+                mod_dir_index
+                    .entry(parent_name.to_ascii_lowercase())
+                    .or_default()
+                    .push(f.id);
+            }
         }
     }
 
@@ -466,6 +496,8 @@ pub fn index_workspace_with_invalidated_paths(
                 &raw,
                 &path_to_id,
                 &stem_index,
+                &mod_dir_index,
+                &lower_rel_paths,
                 &files,
                 &alias_cfg,
             ) {
@@ -514,40 +546,203 @@ pub fn index_workspace_with_invalidated_paths(
         ..Default::default()
     };
     graph.rebuild_adjacency(edges);
-    let persisted_edges = graph
-        .imports
-        .values()
-        .flatten()
-        .filter_map(|edge| {
-            let from = graph.files.get(edge.from_file)?;
-            let to = graph.files.get(edge.to_file)?;
-            let kind = match edge.kind {
-                EdgeKind::Import => "import",
-                EdgeKind::Call => "call",
-                EdgeKind::Inherit => "inherit",
-            };
-            Some((
-                from.rel_path.clone(),
-                to.rel_path.clone(),
-                kind.to_string(),
-                edge.symbol_hint.clone(),
-            ))
-        })
-        .collect::<Vec<_>>();
-    match SqliteIndexStore::open(&cpath) {
-        Ok(mut store) => {
-            if let Err(err) = store.replace_index_state(
-                &dirty_records,
-                &active_paths,
-                &persisted_edges,
-                &CACHE_VERSION.to_string(),
-            ) {
-                eprintln!("Failed to persist workspace index: {err}");
+    if !(all_cached && dirty_records.is_empty() && !files_pruned) {
+        let persisted_edges = graph
+            .imports
+            .values()
+            .flatten()
+            .filter_map(|edge| {
+                let from = graph.files.get(edge.from_file)?;
+                let to = graph.files.get(edge.to_file)?;
+                let kind = match edge.kind {
+                    EdgeKind::Import => "import",
+                    EdgeKind::Call => "call",
+                    EdgeKind::Inherit => "inherit",
+                };
+                Some((
+                    from.rel_path.clone(),
+                    to.rel_path.clone(),
+                    kind.to_string(),
+                    edge.symbol_hint.clone(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        match SqliteIndexStore::open(&cpath) {
+            Ok(mut store) => {
+                if let Err(err) = store.replace_index_state(
+                    &dirty_records,
+                    &active_paths,
+                    &persisted_edges,
+                    &CACHE_VERSION.to_string(),
+                ) {
+                    eprintln!("Failed to persist workspace index: {err}");
+                }
             }
+            Err(err) => eprintln!("Failed to open workspace index cache: {err}"),
         }
-        Err(err) => eprintln!("Failed to open workspace index cache: {err}"),
     }
     Ok(graph)
+}
+
+pub struct FileUpdateSnapshot {
+    #[allow(dead_code)]
+    pub file_id: FileId,
+    pub rel_path: String,
+    pub language: String,
+    pub symbols: Vec<SymbolNode>,
+    pub is_god_file: bool,
+    pub syntax_error_count: usize,
+    pub has_designer_merged: bool,
+    pub outgoing_edges: Vec<(String, String, Option<String>)>,
+}
+
+pub fn prepare_body_only_update(
+    canon_root: &Path,
+    store: &SqliteIndexStore,
+    snapshot: FileUpdateSnapshot,
+) -> Result<Option<(u64, CachedFileRecord, Vec<(String, String, Option<String>)>)>, String> {
+    let rel = Path::new(&snapshot.rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return Ok(None);
+    }
+    let abs_path = canon_root.join(rel);
+    if is_generated_file(&abs_path) {
+        return Ok(None);
+    }
+    let Ok(real_path) = fs::canonicalize(&abs_path) else {
+        return Ok(None);
+    };
+    if !real_path.starts_with(canon_root) {
+        return Ok(None);
+    }
+    let Some(language) = detect_language(&real_path) else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(&real_path)
+        .map_err(|e| format!("Failed to read metadata for {}: {e}", snapshot.rel_path))?;
+    let is_god_file = metadata.len() > 2 * 1024 * 1024;
+    let (bytes, _) = crate::app_paths::read_file_prefix_capped(&real_path, 2 * 1024 * 1024)
+        .map_err(|e| format!("Failed to read {}: {e}", snapshot.rel_path))?;
+    let source = decode_source_bytes(&bytes);
+    let mut parser = Parser::new();
+    let mut ast = parse_file_ast_with_parser(&mut parser, language, &source);
+    if language == SupportedLang::CSharp {
+        for sql_ref in dotnet_meta::extract_sql_proc_literals(&source, &snapshot.rel_path) {
+            ast.raw_imports.push(sql_ref.target_name);
+        }
+    }
+
+    let Some(previous) = store.load_file(&snapshot.rel_path)? else {
+        return Ok(None);
+    };
+    if previous.language != language.as_str()
+        || previous.has_designer_merged
+        || previous.symbols != ast.symbols
+        || previous.raw_imports != ast.raw_imports
+        || previous.namespaces != ast.namespaces
+        || previous.type_refs != ast.type_refs
+        || previous.is_god_file != is_god_file
+        || previous.syntax_error_count != ast.syntax_error_count
+        || snapshot.language != language.as_str()
+        || snapshot.symbols != ast.symbols
+        || snapshot.is_god_file != is_god_file
+        || snapshot.syntax_error_count != ast.syntax_error_count
+        || snapshot.has_designer_merged
+    {
+        return Ok(None);
+    }
+
+    let mtime_ms = file_mtime_ms(&metadata);
+    let record = CachedFileRecord {
+        rel_path: snapshot.rel_path,
+        language: language.as_str().to_string(),
+        mtime_ms,
+        designer_mtime_ms: previous.designer_mtime_ms,
+        is_god_file,
+        syntax_error_count: ast.syntax_error_count,
+        has_designer_merged: false,
+        symbols: ast.symbols,
+        raw_imports: ast.raw_imports,
+        namespaces: ast.namespaces,
+        type_refs: ast.type_refs,
+    };
+    Ok(Some((mtime_ms, record, snapshot.outgoing_edges)))
+}
+
+#[allow(dead_code)]
+pub fn prepare_and_persist_body_only_update(
+    root: &Path,
+    snapshot: FileUpdateSnapshot,
+) -> Result<Option<u64>, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Failed to canonicalize workspace {}: {e}", root.display()))?;
+    let db_path = cache_path_for(&canon_root);
+    let mut store = SqliteIndexStore::open(&db_path)?;
+    let Some((mtime_ms, record, outgoing_edges)) =
+        prepare_body_only_update(&canon_root, &store, snapshot)?
+    else {
+        return Ok(None);
+    };
+    store.upsert_file_incremental(&record, &outgoing_edges)?;
+    Ok(Some(mtime_ms))
+}
+
+pub fn is_structural_csharp_change(
+    canon_root: &Path,
+    rel_path: &str,
+    store: &SqliteIndexStore,
+) -> bool {
+    let norm_rel = CodeGraph::normalize_rel(rel_path);
+    let path = Path::new(&norm_rel);
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext_lower.as_deref(), Some("sln" | "csproj")) {
+        return true;
+    }
+    if ext_lower.as_deref() != Some("cs") {
+        return false;
+    }
+    if is_generated_file(path) {
+        return true;
+    }
+    let abs_path = canon_root.join(path);
+    let Ok(real_path) = fs::canonicalize(&abs_path) else {
+        return true;
+    };
+    if !real_path.starts_with(canon_root) {
+        return true;
+    }
+    let Ok(metadata) = fs::metadata(&real_path) else {
+        return true;
+    };
+    let is_god_file = metadata.len() > 2 * 1024 * 1024;
+    let Ok((bytes, _)) = crate::app_paths::read_file_prefix_capped(&real_path, 2 * 1024 * 1024)
+    else {
+        return true;
+    };
+    let source = decode_source_bytes(&bytes);
+    let mut parser = Parser::new();
+    let mut ast = parse_file_ast_with_parser(&mut parser, SupportedLang::CSharp, &source);
+    for sql_ref in dotnet_meta::extract_sql_proc_literals(&source, &norm_rel) {
+        ast.raw_imports.push(sql_ref.target_name);
+    }
+    let Ok(Some(previous)) = store.load_file(&norm_rel) else {
+        return true;
+    };
+    previous.language != SupportedLang::CSharp.as_str()
+        || previous.has_designer_merged
+        || previous.symbols != ast.symbols
+        || previous.raw_imports != ast.raw_imports
+        || previous.namespaces != ast.namespaces
+        || previous.type_refs != ast.type_refs
+        || previous.is_god_file != is_god_file
+        || previous.syntax_error_count != ast.syntax_error_count
 }
 
 pub fn try_update_file_without_graph_changes(
@@ -587,19 +782,22 @@ pub fn try_update_file_without_graph_changes(
     let Some(language) = detect_language(&real_path) else {
         return Ok(false);
     };
-    if language == SupportedLang::CSharp {
-        return Ok(false);
-    }
     let Some(file_id) = graph.file_by_rel_path(&rel_path) else {
         return Ok(false);
     };
     let metadata = fs::metadata(&real_path)
         .map_err(|e| format!("Failed to read metadata for {rel_path}: {e}"))?;
     let is_god_file = metadata.len() > 2 * 1024 * 1024;
-    let bytes = fs::read(&real_path).map_err(|e| format!("Failed to read {rel_path}: {e}"))?;
+    let (bytes, _) = crate::app_paths::read_file_prefix_capped(&real_path, 2 * 1024 * 1024)
+        .map_err(|e| format!("Failed to read {rel_path}: {e}"))?;
     let source = decode_source_bytes(&bytes);
     let mut parser = Parser::new();
-    let ast = parse_file_ast_with_parser(&mut parser, language, &source);
+    let mut ast = parse_file_ast_with_parser(&mut parser, language, &source);
+    if language == SupportedLang::CSharp {
+        for sql_ref in dotnet_meta::extract_sql_proc_literals(&source, &rel_path) {
+            ast.raw_imports.push(sql_ref.target_name);
+        }
+    }
 
     let file = &graph.files[file_id];
     let db_path = cache_path_for(&canon_root);
@@ -648,6 +846,7 @@ pub fn try_update_file_without_graph_changes(
         rel_path,
         language: language.as_str().to_string(),
         mtime_ms,
+        designer_mtime_ms: previous.designer_mtime_ms,
         is_god_file,
         syntax_error_count: ast.syntax_error_count,
         has_designer_merged: false,
@@ -670,80 +869,80 @@ struct AliasConfig {
 
 fn strip_json_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
+    let mut chars = input.chars().peekable();
     let mut in_string = false;
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(c) = chars.next() {
         if in_string {
             out.push(c);
-            if c == '\\' && i + 1 < chars.len() {
-                i += 1;
-                out.push(chars[i]);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
             } else if c == '"' {
                 in_string = false;
             }
-            i += 1;
             continue;
         }
         if c == '"' {
             in_string = true;
             out.push(c);
-            i += 1;
-        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch == '\n' {
+                    out.push('\n');
+                    break;
+                }
             }
-        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(ch) = chars.next() {
+                if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
             }
-            i += 2;
         } else {
             out.push(c);
-            i += 1;
         }
     }
     out
 }
 
 fn strip_json_trailing_commas(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+    let mut chars = input.chars().peekable();
     let mut in_string = false;
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(c) = chars.next() {
         if in_string {
             out.push(c);
-            if c == '\\' && i + 1 < chars.len() {
-                i += 1;
-                out.push(chars[i]);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
             } else if c == '"' {
                 in_string = false;
             }
-            i += 1;
             continue;
         }
         if c == '"' {
             in_string = true;
             out.push(c);
-            i += 1;
         } else if c == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
+            let mut look = chars.clone();
+            let mut next_non_ws = None;
+            for ch in look.by_ref() {
+                if !ch.is_whitespace() {
+                    next_non_ws = Some(ch);
+                    break;
+                }
             }
-            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
-                i += 1;
+            if matches!(next_non_ws, Some('}') | Some(']')) {
                 continue;
             }
             out.push(c);
-            i += 1;
         } else {
             out.push(c);
-            i += 1;
         }
     }
     out
@@ -752,9 +951,12 @@ fn strip_json_trailing_commas(input: &str) -> String {
 fn load_alias_config(root: &Path) -> AliasConfig {
     for name in ["tsconfig.json", "jsconfig.json"] {
         let path = root.join(name);
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok((bytes, truncated)) = crate::app_paths::read_file_prefix_capped(&path, 1024 * 1024) else {
             continue;
         };
+        if truncated {
+            continue;
+        }
         let no_comments = strip_json_comments(&String::from_utf8_lossy(&bytes));
         let cleaned = strip_json_trailing_commas(&no_comments);
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
@@ -796,11 +998,9 @@ fn load_alias_config(root: &Path) -> AliasConfig {
 }
 
 fn shared_prefix_len(a: &str, b: &str) -> usize {
-    let a_parts: Vec<&str> = a.split('/').filter(|s| !s.is_empty()).collect();
-    let b_parts: Vec<&str> = b.split('/').filter(|s| !s.is_empty()).collect();
-    a_parts
-        .iter()
-        .zip(b_parts.iter())
+    a.split('/')
+        .filter(|s| !s.is_empty())
+        .zip(b.split('/').filter(|s| !s.is_empty()))
         .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
         .count()
 }
@@ -810,18 +1010,20 @@ fn pick_best_candidate(
     from_rel: &str,
     suffix: &str,
     candidates: &[FileId],
+    lower_rel_paths: &[String],
     files: &[FileNode],
 ) -> Option<FileId> {
     let mut best: Option<(usize, FileId)> = None;
     let suffix_slash = format!("/{suffix}");
     let suffix_dot = format!("/{suffix}.");
+    let suffix_start_dot = format!("{suffix}.");
     for &cid in candidates {
         if cid == from_id {
             continue;
         }
-        let rel_lower = files[cid].rel_path.to_ascii_lowercase();
+        let rel_lower = &lower_rel_paths[cid];
         let mut score = shared_prefix_len(from_rel, &files[cid].rel_path) * 10;
-        if rel_lower.contains(&suffix_dot) || rel_lower.starts_with(&format!("{suffix}.")) {
+        if rel_lower.contains(&suffix_dot) || rel_lower.starts_with(&suffix_start_dot) {
             score += 1000;
         } else if rel_lower.contains(&suffix_slash) || rel_lower.contains(suffix) {
             score += 500;
@@ -833,12 +1035,15 @@ fn pick_best_candidate(
     best.map(|(_, cid)| cid)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_import(
     from_id: FileId,
     from_rel: &str,
     raw: &str,
     path_to_id: &HashMap<String, FileId>,
     stem_index: &HashMap<String, Vec<FileId>>,
+    mod_dir_index: &HashMap<String, Vec<FileId>>,
+    lower_rel_paths: &[String],
     files: &[FileNode],
     alias_cfg: &AliasConfig,
 ) -> Option<FileId> {
@@ -846,6 +1051,8 @@ fn resolve_import(
     if cleaned.is_empty() {
         return None;
     }
+
+    let mut scratch = String::with_capacity(128);
 
     // 0. tsconfig/jsconfig path alias resolution (e.g. `@/components/Foo`)
     for (pre, suf, targets) in &alias_cfg.paths {
@@ -868,7 +1075,7 @@ fn resolve_import(
                 } else {
                     replaced.trim_start_matches("./").trim_start_matches('/').to_string()
                 };
-                if let Some(id) = match_with_extensions(&candidate, path_to_id) {
+                if let Some(id) = match_with_extensions(&candidate, path_to_id, &mut scratch) {
                     return Some(id);
                 }
             }
@@ -876,7 +1083,7 @@ fn resolve_import(
     }
     if let Some(ref base) = alias_cfg.base_url {
         let candidate = normalize_joined_path(Path::new(base), &cleaned);
-        if let Some(id) = match_with_extensions(&candidate, path_to_id) {
+        if let Some(id) = match_with_extensions(&candidate, path_to_id, &mut scratch) {
             return Some(id);
         }
     }
@@ -886,12 +1093,12 @@ fn resolve_import(
     // 1. Relative path resolution (TS/JS/C/C++/PHP)
     if cleaned.starts_with("./") || cleaned.starts_with("../") || cleaned.contains('/') {
         let joined = normalize_joined_path(base_dir, &cleaned);
-        if let Some(id) = match_with_extensions(&joined, path_to_id) {
+        if let Some(id) = match_with_extensions(&joined, path_to_id, &mut scratch) {
             return Some(id);
         }
         // Also try matching from workspace root (e.g. `src/foo/bar` or `#include "foo/bar.h"`)
         let root_try = cleaned.trim_start_matches("./").trim_start_matches('/');
-        if let Some(id) = match_with_extensions(root_try, path_to_id) {
+        if let Some(id) = match_with_extensions(root_try, path_to_id, &mut scratch) {
             return Some(id);
         }
     }
@@ -899,7 +1106,7 @@ fn resolve_import(
     // 1b. Direct sibling module/file check (e.g., Rust `mod foo;` -> `base_dir/foo.rs` or `base_dir/foo/mod.rs`)
     if !cleaned.contains('/') && !cleaned.contains("::") && !cleaned.contains('.') {
         let sibling = normalize_joined_path(base_dir, &cleaned);
-        if let Some(id) = match_with_extensions(&sibling, path_to_id) {
+        if let Some(id) = match_with_extensions(&sibling, path_to_id, &mut scratch) {
             if id != from_id {
                 return Some(id);
             }
@@ -918,12 +1125,12 @@ fn resolve_import(
     for i in (0..parts.len()).rev() {
         let sub_path = parts[..=i].join("/");
         let rel_sub = normalize_joined_path(base_dir, &sub_path);
-        if let Some(id) = match_with_extensions(&rel_sub, path_to_id) {
+        if let Some(id) = match_with_extensions(&rel_sub, path_to_id, &mut scratch) {
             if id != from_id {
                 return Some(id);
             }
         }
-        if let Some(id) = match_with_extensions(&sub_path, path_to_id) {
+        if let Some(id) = match_with_extensions(&sub_path, path_to_id, &mut scratch) {
             if id != from_id {
                 return Some(id);
             }
@@ -932,28 +1139,34 @@ fn resolve_import(
         let key = parts[i].to_ascii_lowercase();
         let suffix = sub_path.to_ascii_lowercase();
         if let Some(candidates) = stem_index.get(&key) {
-            if let Some(best) = pick_best_candidate(from_id, from_rel, &suffix, candidates, files) {
+            if let Some(best) = pick_best_candidate(
+                from_id,
+                from_rel,
+                &suffix,
+                candidates,
+                lower_rel_paths,
+                files,
+            ) {
                 return Some(best);
             }
         }
 
         // Check folder-module layout (e.g. `.../state/mod.rs` when `use crate::state::Foo`)
-        if let Some(mod_candidates) = stem_index.get("mod") {
+        if let Some(mod_candidates) = mod_dir_index.get(&key) {
             let mod_suffix = format!("{suffix}/mod.rs");
             let matching_mods: Vec<FileId> = mod_candidates
                 .iter()
                 .copied()
-                .filter(|&cid| {
-                    cid != from_id
-                        && files[cid]
-                            .rel_path
-                            .to_ascii_lowercase()
-                            .ends_with(&mod_suffix)
-                })
+                .filter(|&cid| cid != from_id && lower_rel_paths[cid].ends_with(&mod_suffix))
                 .collect();
-            if let Some(best) =
-                pick_best_candidate(from_id, from_rel, &mod_suffix, &matching_mods, files)
-            {
+            if let Some(best) = pick_best_candidate(
+                from_id,
+                from_rel,
+                &mod_suffix,
+                &matching_mods,
+                lower_rel_paths,
+                files,
+            ) {
                 return Some(best);
             }
         }
@@ -962,7 +1175,11 @@ fn resolve_import(
     None
 }
 
-fn match_with_extensions(candidate: &str, path_to_id: &HashMap<String, FileId>) -> Option<FileId> {
+fn match_with_extensions(
+    candidate: &str,
+    path_to_id: &HashMap<String, FileId>,
+    buf: &mut String,
+) -> Option<FileId> {
     if let Some(&id) = path_to_id.get(candidate) {
         return Some(id);
     }
@@ -974,12 +1191,18 @@ fn match_with_extensions(candidate: &str, path_to_id: &HashMap<String, FileId>) 
             let stem = &candidate[..candidate.len() - js_ext.len()];
             const TS_FALLBACK_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
             for ext in TS_FALLBACK_EXTS {
-                let with_ext = format!("{stem}.{ext}");
-                if let Some(&id) = path_to_id.get(&with_ext) {
+                buf.clear();
+                buf.push_str(stem);
+                buf.push('.');
+                buf.push_str(ext);
+                if let Some(&id) = path_to_id.get(buf.as_str()) {
                     return Some(id);
                 }
-                let with_index = format!("{stem}/index.{ext}");
-                if let Some(&id) = path_to_id.get(&with_index) {
+                buf.clear();
+                buf.push_str(stem);
+                buf.push_str("/index.");
+                buf.push_str(ext);
+                if let Some(&id) = path_to_id.get(buf.as_str()) {
                     return Some(id);
                 }
             }
@@ -992,16 +1215,25 @@ fn match_with_extensions(candidate: &str, path_to_id: &HashMap<String, FileId>) 
         "go", "c", "h", "cpp", "hpp",
     ];
     for ext in EXTS {
-        let with_ext = format!("{candidate}.{ext}");
-        if let Some(&id) = path_to_id.get(&with_ext) {
+        buf.clear();
+        buf.push_str(candidate);
+        buf.push('.');
+        buf.push_str(ext);
+        if let Some(&id) = path_to_id.get(buf.as_str()) {
             return Some(id);
         }
-        let with_index = format!("{candidate}/index.{ext}");
-        if let Some(&id) = path_to_id.get(&with_index) {
+        buf.clear();
+        buf.push_str(candidate);
+        buf.push_str("/index.");
+        buf.push_str(ext);
+        if let Some(&id) = path_to_id.get(buf.as_str()) {
             return Some(id);
         }
-        let with_mod = format!("{candidate}/mod.{ext}");
-        if let Some(&id) = path_to_id.get(&with_mod) {
+        buf.clear();
+        buf.push_str(candidate);
+        buf.push_str("/mod.");
+        buf.push_str(ext);
+        if let Some(&id) = path_to_id.get(buf.as_str()) {
             return Some(id);
         }
     }
@@ -1527,5 +1759,145 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_file(cache_path_for(&tmp));
+    }
+
+    #[test]
+    fn p3_cache_hit_skips_replace_index_state_edge_rewrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("a.ts"), "import './b';\nexport const a = 1;\n").unwrap();
+        fs::write(repo.join("b.ts"), "export const b = 2;\n").unwrap();
+
+        let g1 = index_workspace(&repo, None).unwrap();
+        assert!(!g1.from_cache);
+        let db = cache_path_for(&g1.root);
+        let max_rowid_1 = SqliteIndexStore::open(&db).unwrap().max_edge_rowid();
+        assert!(max_rowid_1 >= 1);
+
+        let g2 = index_workspace(&repo, None).unwrap();
+        assert!(g2.from_cache);
+        let max_rowid_2 = SqliteIndexStore::open(&db).unwrap().max_edge_rowid();
+        assert_eq!(max_rowid_1, max_rowid_2, "100% cache hit must not wipe/rewrite edges");
+        let _ = fs::remove_file(db);
+    }
+
+    #[test]
+    fn p6_winforms_designer_cache_hit_when_unchanged() {
+        let root = test_workspace("winforms_designer_cache");
+        fs::create_dir_all(root.join("UI")).unwrap();
+        fs::write(
+            root.join("UI/CustomGrid.cs"),
+            "namespace Soft.UI { public class CustomGrid {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("UI/Form1.cs"),
+            "namespace Soft.UI { public partial class Form1 {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("UI/Form1.Designer.cs"),
+            "namespace Soft.UI { partial class Form1 { private CustomGrid grid1; } }\n",
+        )
+        .unwrap();
+
+        let g1 = index_workspace(&root, None).expect("first winforms index");
+        assert!(!g1.from_cache);
+        let form_id = g1.file_by_rel_path("UI/Form1.cs").unwrap();
+        let grid_id = g1.file_by_rel_path("UI/CustomGrid.cs").unwrap();
+        assert!(g1.files[form_id].has_designer_merged);
+        assert!(g1
+            .imports
+            .get(&form_id)
+            .is_some_and(|e| e.iter().any(|x| x.to_file == grid_id)));
+
+        let g2 = index_workspace(&root, None).expect("second winforms index");
+        assert!(g2.from_cache, "unchanged WinForms Form1.cs + Form1.Designer.cs must hit cache");
+        let form_id_2 = g2.file_by_rel_path("UI/Form1.cs").unwrap();
+        let grid_id_2 = g2.file_by_rel_path("UI/CustomGrid.cs").unwrap();
+        assert!(g2.files[form_id_2].has_designer_merged);
+        assert!(g2
+            .imports
+            .get(&form_id_2)
+            .is_some_and(|e| e.iter().any(|x| x.to_file == grid_id_2)));
+
+        clean_test_workspace(&root);
+    }
+
+    #[test]
+    fn p6_csharp_body_only_edit_updates_incrementally_without_roslyn_wipe() {
+        let root = test_workspace("csharp_body_only_edit");
+        fs::create_dir_all(root.join("src/Data")).unwrap();
+        fs::create_dir_all(root.join("src/App")).unwrap();
+        fs::write(
+            root.join("src/Data/OrderRepo.cs"),
+            "namespace Soft.Data { public class OrderRepo {} }\n",
+        )
+        .unwrap();
+        let service_path = root.join("src/App/OrderService.cs");
+        fs::write(
+            &service_path,
+            "using Soft.Data;\nnamespace Soft.App { public class OrderService { private OrderRepo _repo; public int Calc() { return 1; } } }\n",
+        )
+        .unwrap();
+
+        let mut graph = index_workspace(&root, None).expect("initial C# index");
+        fs::write(
+            &service_path,
+            "using Soft.Data;\nnamespace Soft.App { public class OrderService { private OrderRepo _repo; public int Calc() { return 42; } } }\n",
+        )
+        .unwrap();
+
+        assert!(
+            try_update_file_without_graph_changes(&root, "src/App/OrderService.cs", &mut graph)
+                .unwrap(),
+            "C# body-only edit with identical symbols/imports/namespaces/type_refs should update incrementally"
+        );
+        clean_test_workspace(&root);
+    }
+
+    #[test]
+    fn p6_mod_rs_resolution_uses_index_without_linear_scan() {
+        let root = test_workspace("mod_rs_index");
+        fs::create_dir_all(root.join("crates/alpha/src/state")).unwrap();
+        fs::create_dir_all(root.join("crates/beta/src/state")).unwrap();
+        fs::write(
+            root.join("crates/alpha/src/state/mod.rs"),
+            "pub struct AlphaState;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/beta/src/state/mod.rs"),
+            "pub struct BetaState;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/alpha/src/main.rs"),
+            "use crate::state::AlphaState;\nfn main() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/beta/src/main.rs"),
+            "use crate::state::BetaState;\nfn main() {}\n",
+        )
+        .unwrap();
+
+        let g = index_workspace(&root, None).expect("index multi-crate mod.rs");
+        let alpha_main = g.file_by_rel_path("crates/alpha/src/main.rs").unwrap();
+        let alpha_mod = g.file_by_rel_path("crates/alpha/src/state/mod.rs").unwrap();
+        let beta_main = g.file_by_rel_path("crates/beta/src/main.rs").unwrap();
+        let beta_mod = g.file_by_rel_path("crates/beta/src/state/mod.rs").unwrap();
+
+        assert!(g
+            .imports
+            .get(&alpha_main)
+            .is_some_and(|e| e.iter().any(|x| x.to_file == alpha_mod)));
+        assert!(g
+            .imports
+            .get(&beta_main)
+            .is_some_and(|e| e.iter().any(|x| x.to_file == beta_mod)));
+
+        clean_test_workspace(&root);
     }
 }

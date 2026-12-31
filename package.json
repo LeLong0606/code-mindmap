@@ -1,8 +1,8 @@
 {
   "name": "code-mindmap",
   "private": false,
-  "version": "0.2.0",
-  "license": "PolyForm-Noncommercial-1.0.0",
+  "version": "0.3.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/LeLong0606/code-mindmap.git"

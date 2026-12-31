@@ -1,11 +1,19 @@
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crossbeam_channel::Receiver;
 use serde::{Deserialize, Serialize};
+
+use crate::app_paths::read_line_capped;
+
+const MAX_META_FILE_BYTES: usize = 16 * 1024;
+const MAX_TOKEN_LEN: usize = 512;
+const MAX_HEADER_BYTES: usize = 4 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +66,14 @@ where
     std::thread::spawn(move || {
         let mut meta_path = initial_path;
         let mut backoff_secs = 1u64;
+        let mut last_emitted: Option<BridgeStatusPayload> = None;
+
+        let mut emit_dedup_status = |st: BridgeStatusPayload| {
+            if should_emit_status(&last_emitted, &st) {
+                last_emitted = Some(st.clone());
+                emit(BridgeMsg::Status(st));
+            }
+        };
 
         loop {
             while let Ok(next_path) = path_rx.try_recv() {
@@ -65,49 +81,101 @@ where
                 backoff_secs = 1;
             }
 
-            match connect_and_stream(&mut meta_path, &path_rx, &emit) {
+            match connect_and_stream(&mut meta_path, &path_rx, &mut emit_dedup_status, &emit) {
                 Ok(()) => {
                     backoff_secs = 1;
                 }
                 Err(reason) => {
-                    emit(BridgeMsg::Status(BridgeStatusPayload {
+                    emit_dedup_status(BridgeStatusPayload {
                         connected: false,
                         reason: Some(reason),
-                    }));
-                    let steps = backoff_secs * 4;
-                    for _ in 0..steps {
-                        if let Ok(next_path) = path_rx.try_recv() {
+                    });
+                    match path_rx.recv_timeout(Duration::from_secs(backoff_secs)) {
+                        Ok(next_path) => {
                             meta_path = next_path;
                             backoff_secs = 1;
-                            break;
                         }
-                        std::thread::sleep(Duration::from_millis(250));
+                        Err(_) => {
+                            backoff_secs = match backoff_secs {
+                                1 => 2,
+                                2 => 5,
+                                5 => 15,
+                                _ => 30,
+                            };
+                        }
                     }
-                    backoff_secs = match backoff_secs {
-                        1 => 2,
-                        _ => 5,
-                    };
                 }
             }
         }
     });
 }
 
-fn connect_and_stream<F>(
+pub fn validate_bridge_token(token: &str) -> Result<(), String> {
+    if token.is_empty() || token.len() > MAX_TOKEN_LEN {
+        return Err("invalid token length".to_string());
+    }
+    if !token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err("token contains invalid or control characters".to_string());
+    }
+    Ok(())
+}
+
+pub fn is_http_200_status(status_line: &str) -> bool {
+    let trimmed = status_line.trim();
+    let mut parts = trimmed.split_whitespace();
+    let Some(proto) = parts.next() else {
+        return false;
+    };
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    proto.starts_with("HTTP/1.") && code == "200"
+}
+
+pub fn should_emit_status(
+    last: &Option<BridgeStatusPayload>,
+    next: &BridgeStatusPayload,
+) -> bool {
+    last.as_ref() != Some(next)
+}
+
+pub fn read_headers_capped<R: BufRead>(reader: &mut R) -> Result<(), String> {
+    let mut hdr = String::new();
+    for _ in 0..MAX_HEADER_COUNT {
+        let n = read_line_capped(reader, &mut hdr, MAX_HEADER_BYTES)
+            .map_err(|e| format!("read header failed: {e}"))?;
+        if n == 0 || hdr.trim().is_empty() {
+            return Ok(());
+        }
+    }
+    Err("too many HTTP response headers".to_string())
+}
+
+fn connect_and_stream<F, S>(
     meta_path: &mut PathBuf,
     path_rx: &Receiver<PathBuf>,
+    emit_status: &mut S,
     emit: &F,
 ) -> Result<(), String>
 where
     F: Fn(BridgeMsg),
+    S: FnMut(BridgeStatusPayload),
 {
-    let bytes =
-        fs::read(meta_path.as_path()).map_err(|_| "ale-query.json not found".to_string())?;
+    let file =
+        File::open(meta_path.as_path()).map_err(|_| "ale-query.json not found".to_string())?;
+    let mut bytes = Vec::new();
+    file.take((MAX_META_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "failed reading ale-query.json".to_string())?;
+    if bytes.len() > MAX_META_FILE_BYTES {
+        return Err("ale-query.json exceeds size cap".to_string());
+    }
     let meta: BridgeMeta =
         serde_json::from_slice(&bytes).map_err(|_| "invalid ale-query.json".to_string())?;
-    if meta.port == 0 || meta.token.is_empty() {
-        return Err("empty port/token".to_string());
+    if meta.port == 0 {
+        return Err("empty port".to_string());
     }
+    validate_bridge_token(&meta.token)?;
 
     let addr: SocketAddr = ([127, 0, 0, 1], meta.port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
@@ -126,35 +194,26 @@ where
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
+    read_line_capped(&mut reader, &mut status_line, MAX_HEADER_BYTES)
         .map_err(|e| format!("read status failed: {e}"))?;
-    if !status_line.contains("200") {
+    if !is_http_200_status(&status_line) {
         return Err(format!("HTTP {}", status_line.trim()));
     }
 
-    loop {
-        let mut hdr = String::new();
-        reader
-            .read_line(&mut hdr)
-            .map_err(|e| format!("read header failed: {e}"))?;
-        if hdr.trim().is_empty() {
-            break;
-        }
-    }
+    read_headers_capped(&mut reader)?;
 
-    emit(BridgeMsg::Status(BridgeStatusPayload {
+    emit_status(BridgeStatusPayload {
         connected: true,
         reason: None,
-    }));
+    });
 
+    let mut line = String::new();
     loop {
         if let Ok(next_path) = path_rx.try_recv() {
             *meta_path = next_path;
             return Ok(());
         }
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
+        match read_line_capped(&mut reader, &mut line, MAX_SSE_LINE_BYTES) {
             Ok(0) => return Err("stream closed".to_string()),
             Ok(_) => {
                 let trimmed = line.trim();
@@ -173,5 +232,41 @@ where
             }
             Err(e) => return Err(format!("stream error: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn p1_bridge_rejects_crlf_and_whitespace_in_token() {
+        assert!(validate_bridge_token("abc\r\nX-Evil: 1").is_err());
+        assert!(validate_bridge_token("abc def").is_err());
+        assert!(validate_bridge_token("tok_valid-123.XYZ").is_ok());
+    }
+
+    #[test]
+    fn p1_bridge_rejects_non_200_containing_200_in_reason() {
+        assert!(!is_http_200_status("HTTP/1.1 403 Error 200\r\n"));
+        assert!(is_http_200_status("HTTP/1.1 200 OK\r\n"));
+    }
+
+    #[test]
+    fn p1_bridge_caps_oversized_header_and_sse_line() {
+        let huge = "X-Big: ".to_string() + &"a".repeat(16 * 1024) + "\r\n\r\n";
+        let mut reader = BufReader::new(Cursor::new(huge.into_bytes()));
+        assert!(read_headers_capped(&mut reader).is_err());
+    }
+
+    #[test]
+    fn p1_bridge_dedupes_offline_status_and_wakes_on_channel() {
+        let st = BridgeStatusPayload {
+            connected: false,
+            reason: Some("ALE offline".into()),
+        };
+        assert!(should_emit_status(&None, &st));
+        assert!(!should_emit_status(&Some(st.clone()), &st));
     }
 }

@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -99,23 +99,34 @@ pub fn handle_mcp_request(g: &CodeGraph, req: &Value) -> Option<Value> {
                     json!({ "cycleCount": groups.len(), "groups": groups })
                 }
                 "export_module_pack" => {
-                    let prefix = args.get("folderPrefix").and_then(Value::as_str).unwrap_or("");
-                    let matched: Vec<Value> = g
-                        .files
-                        .iter()
-                        .filter(|f| f.rel_path.starts_with(prefix))
-                        .take(100)
-                        .map(|f| {
-                            json!({
-                                "relPath": f.rel_path,
-                                "language": f.language,
-                                "usedByCount": g.used_by.get(&f.id).map_or(0, Vec::len),
-                                "importCount": g.imports.get(&f.id).map_or(0, Vec::len),
-                                "symbols": f.symbols.iter().take(12).map(|s| &s.name).collect::<Vec<_>>()
+                    let raw_prefix = args.get("folderPrefix").and_then(Value::as_str).unwrap_or("");
+                    let norm = raw_prefix
+                        .trim()
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .trim_matches('/')
+                        .to_string();
+                    if norm.is_empty() || norm.split('/').any(|seg| seg == "..") {
+                        json!({ "error": "Invalid folderPrefix" })
+                    } else {
+                        let slash_prefix = format!("{norm}/");
+                        let matched: Vec<Value> = g
+                            .files
+                            .iter()
+                            .filter(|f| f.rel_path == norm || f.rel_path.starts_with(&slash_prefix))
+                            .take(100)
+                            .map(|f| {
+                                json!({
+                                    "relPath": f.rel_path,
+                                    "language": f.language,
+                                    "usedByCount": g.used_by.get(&f.id).map_or(0, Vec::len),
+                                    "importCount": g.imports.get(&f.id).map_or(0, Vec::len),
+                                    "symbols": f.symbols.iter().take(12).map(|s| &s.name).collect::<Vec<_>>()
+                                })
                             })
-                        })
-                        .collect();
-                    json!({ "folderPrefix": prefix, "fileCount": matched.len(), "files": matched })
+                            .collect();
+                        json!({ "folderPrefix": norm, "fileCount": matched.len(), "files": matched })
+                    }
                 }
                 _ => json!({ "error": format!("Unknown tool: {name}") }),
             };
@@ -139,23 +150,50 @@ pub fn handle_mcp_request(g: &CodeGraph, req: &Value) -> Option<Value> {
     }
 }
 
+pub fn process_mcp_line(g: &CodeGraph, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(req) => handle_mcp_request(g, &req)
+            .map(|resp| serde_json::to_string(&resp).unwrap_or_default()),
+        Err(_) => Some(
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "Parse error" }
+            }))
+            .unwrap_or_default(),
+        ),
+    }
+}
+
 pub fn run_mcp_stdio(workspace_root: &Path) -> Result<(), String> {
+    const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
     let g = index_workspace(workspace_root, None)?;
     let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else {
-            break;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(req) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(resp) = handle_mcp_request(&g, &req) {
-                let serialized = serde_json::to_string(&resp).unwrap_or_default();
-                let _ = writeln!(stdout, "{serialized}");
+    let mut line = String::new();
+    loop {
+        match crate::app_paths::read_line_capped(&mut reader, &mut line, MAX_MCP_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Some(serialized) = process_mcp_line(&g, &line) {
+                    let _ = writeln!(stdout, "{serialized}");
+                    let _ = stdout.flush();
+                }
+            }
+            Err(_) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Request line exceeded 1 MB cap" }
+                });
+                let _ = writeln!(stdout, "{}", serde_json::to_string(&err_resp).unwrap_or_default());
                 let _ = stdout.flush();
+                break;
             }
         }
     }
@@ -221,5 +259,47 @@ mod tests {
         let cyc_resp = handle_mcp_request(&g, &cyc_req).unwrap();
         let cyc_text = cyc_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(cyc_text.contains("\"cycleCount\": 1"));
+    }
+
+    #[test]
+    fn p2_mcp_module_pack_enforces_dir_boundary_and_returns_32700_on_bad_json() {
+        let mut g = sample_graph();
+        g.files.push(FileNode {
+            id: 3,
+            rel_path: "UI-extra/Secret.cs".into(),
+            abs_path: PathBuf::from("UI-extra/Secret.cs"),
+            language: "csharp".into(),
+            mtime_ms: 1,
+            symbols: vec![],
+            is_god_file: false,
+            syntax_error_count: 0,
+            has_designer_merged: false,
+        });
+        g.rebuild_adjacency(vec![]);
+
+        let pack_req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "export_module_pack",
+                "arguments": { "folderPrefix": "UI" }
+            }
+        });
+        let resp = handle_mcp_request(&g, &pack_req).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("UI/OrderForm.cs"));
+        assert!(!text.contains("UI-extra/Secret.cs"), "sibling folder leaked: {text}");
+
+        let err_out = process_mcp_line(&g, "{bad json").expect("should emit -32700");
+        assert!(err_out.contains("-32700"), "expected -32700, got {err_out}");
+    }
+
+    #[test]
+    fn p2_mcp_rejects_oversized_stdin_line() {
+        let huge = "a".repeat(2 * 1024 * 1024) + "\n";
+        let mut reader = io::BufReader::new(io::Cursor::new(huge.into_bytes()));
+        let mut buf = String::new();
+        assert!(crate::app_paths::read_line_capped(&mut reader, &mut buf, 1024 * 1024).is_err());
     }
 }

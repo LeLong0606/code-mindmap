@@ -4,9 +4,9 @@ import {
   EdgeLabelRenderer,
   getBezierPath,
   type EdgeProps,
-  useStore,
 } from '@xyflow/react';
 import type { ElkEdgeSection } from '../utils/elkLayout.ts';
+import { useReactFlowZoomTier } from '../utils/reactFlowZoomContext.ts';
 
 export type ElkSplineEdgeData = {
   elkSections?: ElkEdgeSection[];
@@ -69,9 +69,8 @@ function buildElkSplinePath(
 
 export const ElkSplineEdge = memo(function ElkSplineEdge(props: EdgeProps) {
   const edgeData = (props.data ?? {}) as ElkSplineEdgeData;
-  const showZoomLabel = useStore(
-    (state) => !edgeData.showLabelAtZoom || state.transform[2] >= 0.7
-  );
+  const { showEdgeLabels } = useReactFlowZoomTier();
+  const showZoomLabel = !edgeData.showLabelAtZoom || showEdgeLabels;
   const {
     id,
     sourceX,

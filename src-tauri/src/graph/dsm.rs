@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use serde::Serialize;
 
-use crate::graph::cluster::build_cluster_graph;
+use crate::graph::cluster::build_cluster_topology;
 use crate::graph::model::CodeGraph;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub struct DsmMatrixPayload {
 /// placing clean acyclic edges in the lower triangle (`row > col`) and cycle feedback edges
 /// in the upper triangle (`row < col`) with `is_upper_cycle = true`.
 pub fn compute_dsm_matrix(g: &CodeGraph, depth: usize) -> DsmMatrixPayload {
-    let cg = build_cluster_graph(g, depth);
+    let cg = build_cluster_topology(g, depth);
     let n = cg.clusters.len();
     if n == 0 {
         return DsmMatrixPayload {
@@ -52,68 +52,63 @@ pub fn compute_dsm_matrix(g: &CodeGraph, depth: usize) -> DsmMatrixPayload {
         }
     }
 
-    // Tarjan SCC on cluster graph
+    // Iterative Tarjan SCC on cluster graph (safe for deep dependency chains)
     let mut idx_counter = 0usize;
     let mut indices = vec![None; n];
     let mut lowlink = vec![0usize; n];
     let mut on_stack = vec![false; n];
-    let mut stack = Vec::new();
+    let mut tarjan_stack = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
     let mut sccs: Vec<Vec<usize>> = Vec::new();
 
-    #[allow(clippy::too_many_arguments)]
-    fn strong_connect(
-        v: usize,
-        raw_adj: &[Vec<(usize, usize)>],
-        idx_counter: &mut usize,
-        indices: &mut [Option<usize>],
-        lowlink: &mut [usize],
-        on_stack: &mut [bool],
-        stack: &mut Vec<usize>,
-        sccs: &mut Vec<Vec<usize>>,
-    ) {
-        indices[v] = Some(*idx_counter);
-        lowlink[v] = *idx_counter;
-        *idx_counter += 1;
-        stack.push(v);
-        on_stack[v] = true;
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(idx_counter);
+        lowlink[start] = idx_counter;
+        idx_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
 
-        for &(w, _) in &raw_adj[v] {
-            if indices[w].is_none() {
-                strong_connect(w, raw_adj, idx_counter, indices, lowlink, on_stack, stack, sccs);
-                lowlink[v] = lowlink[v].min(lowlink[w]);
-            } else if on_stack[w] {
-                if let Some(wi) = indices[w] {
-                    lowlink[v] = lowlink[v].min(wi);
+        while let Some((v, edge_idx)) = call_stack.last_mut() {
+            let v_id = *v;
+            let adj = &raw_adj[v_id];
+            if *edge_idx < adj.len() {
+                let w = adj[*edge_idx].0;
+                *edge_idx += 1;
+                if indices[w].is_none() {
+                    indices[w] = Some(idx_counter);
+                    lowlink[w] = idx_counter;
+                    idx_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    if let Some(wi) = indices[w] {
+                        lowlink[v_id] = lowlink[v_id].min(wi);
+                    }
+                }
+            } else {
+                if Some(lowlink[v_id]) == indices[v_id] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v_id {
+                            break;
+                        }
+                    }
+                    comp.sort_by(|&a, &b| raw_adj[a].len().cmp(&raw_adj[b].len()).then_with(|| a.cmp(&b)));
+                    sccs.push(comp);
+                }
+                call_stack.pop();
+                if let Some((parent, _)) = call_stack.last() {
+                    let p_id = *parent;
+                    lowlink[p_id] = lowlink[p_id].min(lowlink[v_id]);
                 }
             }
-        }
-
-        if Some(lowlink[v]) == indices[v] {
-            let mut comp = Vec::new();
-            while let Some(w) = stack.pop() {
-                on_stack[w] = false;
-                comp.push(w);
-                if w == v {
-                    break;
-                }
-            }
-            comp.sort_by(|&a, &b| raw_adj[a].len().cmp(&raw_adj[b].len()).then_with(|| a.cmp(&b)));
-            sccs.push(comp);
-        }
-    }
-
-    for v in 0..n {
-        if indices[v].is_none() {
-            strong_connect(
-                v,
-                &raw_adj,
-                &mut idx_counter,
-                &mut indices,
-                &mut lowlink,
-                &mut on_stack,
-                &mut stack,
-                &mut sccs,
-            );
         }
     }
 
@@ -127,15 +122,21 @@ pub fn compute_dsm_matrix(g: &CodeGraph, depth: usize) -> DsmMatrixPayload {
     // Reverse topological order on SCC DAG: if caller_scc -> dep_scc, dep_scc gets LOWER index so caller row > dep col.
     let scc_count = sccs.len();
     let mut rev_scc_adj: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
-    let mut rev_indegree = vec![0usize; scc_count];
     for (u, adj) in raw_adj.iter().enumerate() {
         let su = raw_to_scc[u];
         for &(v, _) in adj {
             let sv = raw_to_scc[v];
-            if su != sv && !rev_scc_adj[sv].contains(&su) {
+            if su != sv {
                 rev_scc_adj[sv].push(su);
-                rev_indegree[su] += 1;
             }
+        }
+    }
+    let mut rev_indegree = vec![0usize; scc_count];
+    for adj in &mut rev_scc_adj {
+        adj.sort_unstable();
+        adj.dedup();
+        for &su in adj.iter() {
+            rev_indegree[su] += 1;
         }
     }
 
@@ -146,8 +147,10 @@ pub fn compute_dsm_matrix(g: &CodeGraph, depth: usize) -> DsmMatrixPayload {
         }
     }
     let mut ordered_sccs = Vec::with_capacity(scc_count);
+    let mut in_ordered = vec![false; scc_count];
     while let Some(u) = q.pop_front() {
         ordered_sccs.push(u);
+        in_ordered[u] = true;
         for &next in &rev_scc_adj[u] {
             rev_indegree[next] -= 1;
             if rev_indegree[next] == 0 {
@@ -156,8 +159,8 @@ pub fn compute_dsm_matrix(g: &CodeGraph, depth: usize) -> DsmMatrixPayload {
         }
     }
     if ordered_sccs.len() < scc_count {
-        for sid in 0..scc_count {
-            if !ordered_sccs.contains(&sid) {
+        for (sid, &seen) in in_ordered.iter().enumerate() {
+            if !seen {
                 ordered_sccs.push(sid);
             }
         }
@@ -261,5 +264,32 @@ mod tests {
         // Cycle D <-> E must produce at least one upper triangle cell flagged is_upper_cycle
         assert!(dsm.cells.iter().any(|c| c.is_upper_cycle && c.row < c.col));
         assert!(dsm.cycle_edge_count >= 1);
+    }
+
+    #[test]
+    fn p3_dsm_iterative_tarjan_handles_5000_node_chain_without_stack_overflow() {
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let mut g = CodeGraph::default();
+                let mut edges = Vec::new();
+                for i in 0..5000usize {
+                    g.files.push(make_file(i, &format!("M{i}/f.cs")));
+                    if i + 1 < 5000 {
+                        edges.push(RefEdge {
+                            from_file: i,
+                            to_file: i + 1,
+                            kind: EdgeKind::Import,
+                            symbol_hint: None,
+                        });
+                    }
+                }
+                g.rebuild_adjacency(edges);
+                let dsm = compute_dsm_matrix(&g, 1);
+                assert_eq!(dsm.ids.len(), 5000);
+                assert_eq!(dsm.cycle_edge_count, 0);
+            })
+            .unwrap();
+        handle.join().expect("5000-node chain must not stack overflow");
     }
 }

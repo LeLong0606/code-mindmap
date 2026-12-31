@@ -3,9 +3,12 @@ import { codeToHtml } from 'shiki';
 import { invoke } from '@tauri-apps/api/core';
 import { ExternalLink, FileCode2, Link2, X } from 'lucide-react';
 import type { FileContentPayload, SymbolRefPayload } from '../types.ts';
+import { buildShikiCacheKey, shikiHtmlCache } from '../utils/shikiCache.ts';
+import { shouldHighlightWithShiki } from '../utils/codePreviewGuard.ts';
 
 type Props = {
   file: FileContentPayload | null;
+  workspaceKey?: string;
   highlightRange: [number, number] | null;
   themeMode: 'dark' | 'light';
   activeSymbol?: string | null;
@@ -29,19 +32,10 @@ const SHIKI_LANG_MAP: Record<string, string> = {
 };
 
 const DEFAULT_LINE_CAP = 1200;
-const SHIKI_CACHE_MAX = 40;
-const shikiHtmlCache = new Map<string, string>();
-
-function setCachedHtml(key: string, html: string) {
-  if (shikiHtmlCache.size >= SHIKI_CACHE_MAX) {
-    const oldest = shikiHtmlCache.keys().next().value;
-    if (oldest !== undefined) shikiHtmlCache.delete(oldest);
-  }
-  shikiHtmlCache.set(key, html);
-}
 
 export function CodePreview({
   file,
+  workspaceKey = '',
   highlightRange,
   themeMode,
   activeSymbol,
@@ -56,18 +50,40 @@ export function CodePreview({
   const lines = useMemo(() => (file ? file.content.split('\n') : []), [file]);
   const isTruncated = !showAllLines && lines.length > DEFAULT_LINE_CAP;
   const visibleCount = isTruncated ? DEFAULT_LINE_CAP : Math.min(lines.length, 4000);
+  const visibleSource = useMemo(() => {
+    if (!file) return '';
+    return lines.length > visibleCount ? lines.slice(0, visibleCount).join('\n') : file.content;
+  }, [file, lines, visibleCount]);
+  const canHighlight = useMemo(
+    () => Boolean(file) && shouldHighlightWithShiki(visibleSource),
+    [file, visibleSource]
+  );
+  const gutterText = useMemo(() => {
+    if (visibleCount <= 0) return '';
+    const nums = new Array<string>(visibleCount);
+    for (let i = 0; i < visibleCount; i += 1) {
+      nums[i] = String(i + 1);
+    }
+    return nums.join('\n');
+  }, [visibleCount]);
 
   useEffect(() => {
     setShowAllLines(false);
   }, [file?.fileId]);
 
   useEffect(() => {
-    if (!file) {
+    if (!file || !canHighlight) {
       setHighlightedHtml('');
       return;
     }
 
-    const cacheKey = `${file.fileId}:${themeMode}:${visibleCount}`;
+    const cacheKey = buildShikiCacheKey(
+      workspaceKey,
+      file.relPath,
+      file.content,
+      themeMode,
+      visibleCount
+    );
     const cached = shikiHtmlCache.get(cacheKey);
     if (cached !== undefined) {
       setHighlightedHtml(cached);
@@ -77,12 +93,11 @@ export function CodePreview({
     let cancelled = false;
     const lang = SHIKI_LANG_MAP[file.language] ?? 'text';
     const theme = themeMode === 'dark' ? 'github-dark-default' : 'github-light-default';
-    const source = lines.length > visibleCount ? lines.slice(0, visibleCount).join('\n') : file.content;
 
-    void codeToHtml(source, { lang, theme })
+    void codeToHtml(visibleSource, { lang, theme })
       .then((html) => {
         if (cancelled) return;
-        setCachedHtml(cacheKey, html);
+        shikiHtmlCache.set(cacheKey, html);
         startTransition(() => {
           setHighlightedHtml(html);
         });
@@ -94,7 +109,7 @@ export function CodePreview({
     return () => {
       cancelled = true;
     };
-  }, [file, lines, themeMode, visibleCount]);
+  }, [canHighlight, file, themeMode, visibleCount, visibleSource, workspaceKey]);
 
   useEffect(() => {
     if (!highlightRange || !scrollRef.current) return;
@@ -175,29 +190,26 @@ export function CodePreview({
       </div>
 
       <div ref={scrollRef} className="flex-1 overflow-auto p-3">
+        {!canHighlight && (
+          <div
+            className="mb-2 rounded-md border px-2.5 py-1 text-[11px]"
+            style={{
+              background: 'var(--bg-surface)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            Plain text preview (file exceeds highlight limit)
+          </div>
+        )}
         {highlightedHtml ? (
           <div className="flex min-w-max">
-            <div
-              className="font-mono-code select-none pr-3 text-right text-[12px] leading-[1.55]"
+            <pre
+              className="font-mono-code m-0 select-none pr-3 text-right text-[12.5px] leading-[1.55]"
               style={{ color: 'var(--text-muted)' }}
             >
-              {lines.slice(0, visibleCount).map((_, idx) => {
-                const ln = idx + 1;
-                const active =
-                  highlightRange !== null && ln >= highlightRange[0] && ln <= highlightRange[1];
-                return (
-                  <div
-                    key={ln}
-                    style={{
-                      color: active ? 'var(--accent)' : 'var(--text-muted)',
-                      fontWeight: active ? 600 : 400,
-                    }}
-                  >
-                    {ln}
-                  </div>
-                );
-              })}
-            </div>
+              {gutterText}
+            </pre>
             <div
               className="shiki-code flex-1"
               dangerouslySetInnerHTML={{ __html: highlightedHtml }}
@@ -205,10 +217,10 @@ export function CodePreview({
           </div>
         ) : (
           <pre
-            className="font-mono-code text-[12.5px] leading-[1.55]"
+            className="font-mono-code m-0 text-[12.5px] leading-[1.55]"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {lines.slice(0, visibleCount).join('\n')}
+            {visibleSource}
           </pre>
         )}
       </div>

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   appendFlowLog,
@@ -7,6 +8,7 @@ import {
   resolveNextViewModeAfterSearch,
   selectTopFileInFolder,
   shouldFetchFlowImpact,
+  shouldFetchFlowPreview,
 } from '../src/utils/neuralFlowEngine.ts';
 import type { FileNodeInfo, ImpactPayload, LiveEventWithId, WorkspaceHealthPayload } from '../src/types.ts';
 
@@ -90,4 +92,22 @@ test('NF-P4-T4: shouldFetchFlowImpact and liveEventToLogEntry integrate cleanly'
   assert.equal(logEntry.message, 'Order.cs');
   const next = appendFlowLog([], logEntry);
   assert.equal(next.length, 1);
+});
+
+test('p2_telemetry_dock_forwards_workspace_key_and_flow_preview_checks_dock', () => {
+  assert.equal(shouldFetchFlowPreview('flow', true, 42, null), true);
+  assert.equal(shouldFetchFlowPreview('flow', true, 42, 42), false);
+  assert.equal(shouldFetchFlowPreview('flow', false, 42, null), false);
+  assert.equal(shouldFetchFlowPreview('micro', true, 42, null), false);
+  assert.equal(shouldFetchFlowPreview('flow', true, null, null), false);
+
+  const dockSrc = readFileSync(
+    new URL('../src/components/TelemetryDock.tsx', import.meta.url),
+    'utf8'
+  );
+  assert.ok(dockSrc.includes('workspaceKey'));
+  assert.ok(dockSrc.includes('workspaceKey={workspaceKey}'));
+
+  const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(appSrc.includes('<TelemetryDock') && appSrc.includes('workspaceKey={workspace.root}'));
 });

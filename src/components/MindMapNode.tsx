@@ -1,7 +1,8 @@
 import { memo } from 'react';
-import { Handle, Position, useStore, type NodeProps } from '@xyflow/react';
+import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { FileNodeInfo, SymbolInfo } from '../types.ts';
+import { useReactFlowZoomTier } from '../utils/reactFlowZoomContext.ts';
 
 export type MindMapNodeData = {
   file: FileNodeInfo;
@@ -73,7 +74,7 @@ export const MindMapNode = memo(function MindMapNode({ data }: NodeProps & { dat
     liveAction,
     liveProvider,
   } = data;
-  const isMacroZoom = useStore((s) => s.transform[2] < 0.45);
+  const { isMacroZoom } = useReactFlowZoomTier();
   const macroMode = Boolean(showAllSymbols && isMacroZoom);
   const parts = file.relPath.split('/');
   const fileName = parts.pop() ?? file.relPath;

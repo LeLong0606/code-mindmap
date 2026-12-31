@@ -20,7 +20,10 @@ export function CommandPalette({ open, onClose, onSelect, placeholder }: Props) 
     if (!open) return;
     setQuery('');
     setActiveIdx(0);
-    setTimeout(() => inputRef.current?.focus(), 20);
+    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 20);
+    return () => {
+      window.clearTimeout(focusTimer);
+    };
   }, [open]);
 
   useEffect(() => {

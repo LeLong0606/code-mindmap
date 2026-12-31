@@ -11,6 +11,8 @@ pub struct CachedFileRecord {
     pub rel_path: String,
     pub language: String,
     pub mtime_ms: u64,
+    #[serde(default)]
+    pub designer_mtime_ms: u64,
     pub is_god_file: bool,
     pub syntax_error_count: usize,
     pub has_designer_merged: bool,
@@ -18,13 +20,6 @@ pub struct CachedFileRecord {
     pub raw_imports: Vec<String>,
     pub namespaces: Vec<String>,
     pub type_refs: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FtsSymbolHit {
-    pub rel_path: String,
-    pub symbol_name: String,
-    pub kind: String,
 }
 
 pub struct SqliteIndexStore {
@@ -53,6 +48,7 @@ impl SqliteIndexStore {
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA temp_store=MEMORY;
+            PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -61,6 +57,7 @@ impl SqliteIndexStore {
                 rel_path TEXT PRIMARY KEY,
                 language TEXT NOT NULL,
                 mtime_ms INTEGER NOT NULL,
+                designer_mtime_ms INTEGER NOT NULL DEFAULT 0,
                 is_god_file INTEGER NOT NULL DEFAULT 0,
                 syntax_error_count INTEGER NOT NULL DEFAULT 0,
                 has_designer_merged INTEGER NOT NULL DEFAULT 0,
@@ -76,11 +73,7 @@ impl SqliteIndexStore {
                 symbol_hint TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_rel);
-            CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
-                rel_path,
-                symbol_name,
-                kind
-            );
+            DROP TABLE IF EXISTS symbols_fts;
             ",
         )
         .map_err(|e| format!("SQLite schema init failed: {e}"))?;
@@ -106,6 +99,12 @@ impl SqliteIndexStore {
             )
             .map_err(|e| format!("SQLite type references migration failed: {e}"))?;
         }
+        if !columns.contains("designer_mtime_ms") {
+            conn.execute_batch(
+                "ALTER TABLE files ADD COLUMN designer_mtime_ms INTEGER NOT NULL DEFAULT 0",
+            )
+            .map_err(|e| format!("SQLite designer_mtime_ms migration failed: {e}"))?;
+        }
         Ok(Self { conn })
     }
 
@@ -120,22 +119,23 @@ impl SqliteIndexStore {
             .map_err(|e| format!("SQLite cache version read failed: {e}"))
     }
 
+    #[cfg(test)]
+    pub fn max_edge_rowid(&self) -> i64 {
+        self.conn
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM edges", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
     pub fn db_path_for_root(root: &Path) -> PathBuf {
-        let mut hash: u64 = 14695981039346656037;
-        for b in root.to_string_lossy().as_bytes() {
-            hash ^= *b as u64;
-            hash = hash.wrapping_mul(1099511628211);
-        }
-        std::env::temp_dir()
-            .join("code-mindmap-cache")
-            .join(format!("{hash:016x}.sqlite"))
+        let hash = crate::app_paths::sha256_hex(root.to_string_lossy().as_bytes());
+        crate::app_paths::app_private_cache_dir().join(format!("{hash}.sqlite"))
     }
 
     pub fn load_all_files(&self) -> Result<HashMap<String, CachedFileRecord>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT rel_path, language, mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json FROM files",
+                "SELECT rel_path, language, mtime_ms, designer_mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json FROM files",
             )
             .map_err(|e| format!("SQLite prepare load failed: {e}"))?;
 
@@ -144,68 +144,145 @@ impl SqliteIndexStore {
                 let rel_path: String = row.get(0)?;
                 let language: String = row.get(1)?;
                 let mtime_i64: i64 = row.get(2)?;
-                let is_god_file: i64 = row.get(3)?;
-                let syntax_error_count: i64 = row.get(4)?;
-                let has_designer_merged: i64 = row.get(5)?;
-                let sym_json: String = row.get(6)?;
-                let imp_json: String = row.get(7)?;
-                let namespaces_json: String = row.get(8)?;
-                let type_refs_json: String = row.get(9)?;
-                let symbols: Vec<SymbolNode> =
-                    serde_json::from_str(&sym_json).unwrap_or_default();
-                let raw_imports: Vec<String> =
-                    serde_json::from_str(&imp_json).unwrap_or_default();
+                let designer_mtime_i64: i64 = row.get(3)?;
+                let is_god_file: i64 = row.get(4)?;
+                let syntax_error_count: i64 = row.get(5)?;
+                let has_designer_merged: i64 = row.get(6)?;
+                let sym_json: String = row.get(7)?;
+                let imp_json: String = row.get(8)?;
+                let namespaces_json: String = row.get(9)?;
+                let type_refs_json: String = row.get(10)?;
                 Ok((
-                    rel_path.clone(),
-                    CachedFileRecord {
-                        rel_path,
-                        language,
-                        mtime_ms: mtime_i64.max(0) as u64,
-                        is_god_file: is_god_file != 0,
-                        syntax_error_count: syntax_error_count.max(0) as usize,
-                        has_designer_merged: has_designer_merged != 0,
-                        symbols,
-                        raw_imports,
-                        namespaces: serde_json::from_str(&namespaces_json).unwrap_or_default(),
-                        type_refs: serde_json::from_str(&type_refs_json).unwrap_or_default(),
-                    },
+                    rel_path,
+                    language,
+                    mtime_i64,
+                    designer_mtime_i64,
+                    is_god_file,
+                    syntax_error_count,
+                    has_designer_merged,
+                    sym_json,
+                    imp_json,
+                    namespaces_json,
+                    type_refs_json,
                 ))
             })
             .map_err(|e| format!("SQLite query_map failed: {e}"))?;
 
         let mut out = HashMap::new();
-        for item in rows.flatten() {
-            out.insert(item.0, item.1);
+        for item in rows {
+            match item {
+                Ok((
+                    rel_path,
+                    language,
+                    mtime_i64,
+                    designer_mtime_i64,
+                    is_god_file,
+                    syntax_error_count,
+                    has_designer_merged,
+                    sym_json,
+                    imp_json,
+                    namespaces_json,
+                    type_refs_json,
+                )) => {
+                    let (Ok(symbols), Ok(raw_imports), Ok(namespaces), Ok(type_refs)) = (
+                        serde_json::from_str::<Vec<SymbolNode>>(&sym_json),
+                        serde_json::from_str::<Vec<String>>(&imp_json),
+                        serde_json::from_str::<Vec<String>>(&namespaces_json),
+                        serde_json::from_str::<Vec<String>>(&type_refs_json),
+                    ) else {
+                        eprintln!("Skipping corrupt SQLite cache JSON for {rel_path}");
+                        continue;
+                    };
+                    out.insert(
+                        rel_path.clone(),
+                        CachedFileRecord {
+                            rel_path,
+                            language,
+                            mtime_ms: mtime_i64.max(0) as u64,
+                            designer_mtime_ms: designer_mtime_i64.max(0) as u64,
+                            is_god_file: is_god_file != 0,
+                            syntax_error_count: syntax_error_count.max(0) as usize,
+                            has_designer_merged: has_designer_merged != 0,
+                            symbols,
+                            raw_imports,
+                            namespaces,
+                            type_refs,
+                        },
+                    );
+                }
+                Err(err) => {
+                    eprintln!("SQLite row decode failed (cache entry skipped): {err}");
+                }
+            }
         }
         Ok(out)
     }
 
     pub fn load_file(&self, rel_path: &str) -> Result<Option<CachedFileRecord>, String> {
-        self.conn
+        let row_opt = self
+            .conn
             .query_row(
-                "SELECT rel_path, language, mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json FROM files WHERE rel_path = ?1",
+                "SELECT rel_path, language, mtime_ms, designer_mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json FROM files WHERE rel_path = ?1",
                 params![rel_path],
                 |row| {
-                    let symbols_json: String = row.get(6)?;
-                    let raw_imports_json: String = row.get(7)?;
-                    let namespaces_json: String = row.get(8)?;
-                    let type_refs_json: String = row.get(9)?;
-                    Ok(CachedFileRecord {
-                        rel_path: row.get(0)?,
-                        language: row.get(1)?,
-                        mtime_ms: row.get::<_, i64>(2)?.max(0) as u64,
-                        is_god_file: row.get::<_, i64>(3)? != 0,
-                        syntax_error_count: row.get::<_, i64>(4)?.max(0) as usize,
-                        has_designer_merged: row.get::<_, i64>(5)? != 0,
-                        symbols: serde_json::from_str(&symbols_json).unwrap_or_default(),
-                        raw_imports: serde_json::from_str(&raw_imports_json).unwrap_or_default(),
-                        namespaces: serde_json::from_str(&namespaces_json).unwrap_or_default(),
-                        type_refs: serde_json::from_str(&type_refs_json).unwrap_or_default(),
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
+                    ))
                 },
             )
             .optional()
-            .map_err(|e| format!("SQLite load file failed: {e}"))
+            .map_err(|e| format!("SQLite load file failed: {e}"))?;
+
+        let Some((
+            rel_path,
+            language,
+            mtime_i64,
+            designer_mtime_i64,
+            is_god_file,
+            syntax_error_count,
+            has_designer_merged,
+            sym_json,
+            imp_json,
+            namespaces_json,
+            type_refs_json,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+
+        let (Ok(symbols), Ok(raw_imports), Ok(namespaces), Ok(type_refs)) = (
+            serde_json::from_str::<Vec<SymbolNode>>(&sym_json),
+            serde_json::from_str::<Vec<String>>(&imp_json),
+            serde_json::from_str::<Vec<String>>(&namespaces_json),
+            serde_json::from_str::<Vec<String>>(&type_refs_json),
+        ) else {
+            eprintln!("Invalid SQLite cache JSON for {rel_path}, treating as cache miss");
+            return Ok(None);
+        };
+
+        Ok(Some(CachedFileRecord {
+            rel_path,
+            language,
+            mtime_ms: mtime_i64.max(0) as u64,
+            designer_mtime_ms: designer_mtime_i64.max(0) as u64,
+            is_god_file: is_god_file != 0,
+            syntax_error_count: syntax_error_count.max(0) as usize,
+            has_designer_merged: has_designer_merged != 0,
+            symbols,
+            raw_imports,
+            namespaces,
+            type_refs,
+        }))
     }
 
     pub fn upsert_batch(&mut self, records: &[CachedFileRecord]) -> Result<(), String> {
@@ -217,11 +294,12 @@ impl SqliteIndexStore {
         {
             let mut upsert_stmt = tx
                 .prepare(
-                    "INSERT INTO files (rel_path, language, mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    "INSERT INTO files (rel_path, language, mtime_ms, designer_mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                      ON CONFLICT(rel_path) DO UPDATE SET
                         language=excluded.language,
                         mtime_ms=excluded.mtime_ms,
+                        designer_mtime_ms=excluded.designer_mtime_ms,
                         is_god_file=excluded.is_god_file,
                         syntax_error_count=excluded.syntax_error_count,
                         has_designer_merged=excluded.has_designer_merged,
@@ -231,12 +309,6 @@ impl SqliteIndexStore {
                         type_refs_json=excluded.type_refs_json",
                 )
                 .map_err(|e| format!("SQLite prepare upsert failed: {e}"))?;
-            let mut del_fts = tx
-                .prepare("DELETE FROM symbols_fts WHERE rel_path = ?1")
-                .map_err(|e| format!("SQLite prepare del_fts failed: {e}"))?;
-            let mut ins_fts = tx
-                .prepare("INSERT INTO symbols_fts (rel_path, symbol_name, kind) VALUES (?1, ?2, ?3)")
-                .map_err(|e| format!("SQLite prepare ins_fts failed: {e}"))?;
 
             for rec in records {
                 let sym_json = serde_json::to_string(&rec.symbols).unwrap_or_else(|_| "[]".into());
@@ -251,6 +323,7 @@ impl SqliteIndexStore {
                         rec.rel_path,
                         rec.language,
                         rec.mtime_ms as i64,
+                        rec.designer_mtime_ms as i64,
                         i64::from(rec.is_god_file),
                         rec.syntax_error_count as i64,
                         i64::from(rec.has_designer_merged),
@@ -260,15 +333,6 @@ impl SqliteIndexStore {
                         type_refs_json
                     ])
                     .map_err(|e| format!("SQLite upsert failed: {e}"))?;
-
-                del_fts
-                    .execute(params![rec.rel_path])
-                    .map_err(|e| format!("SQLite del_fts failed: {e}"))?;
-                for s in &rec.symbols {
-                    ins_fts
-                        .execute(params![rec.rel_path, s.name, s.kind.label()])
-                        .map_err(|e| format!("SQLite ins_fts failed: {e}"))?;
-                }
             }
         }
 
@@ -280,68 +344,77 @@ impl SqliteIndexStore {
         record: &CachedFileRecord,
         outgoing_edges: &[(String, String, Option<String>)],
     ) -> Result<(), String> {
+        self.upsert_files_incremental(&[(record.clone(), outgoing_edges.to_vec())])
+    }
+
+    pub fn upsert_files_incremental(
+        &mut self,
+        items: &[(CachedFileRecord, Vec<(String, String, Option<String>)>)],
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let tx = self
             .conn
             .transaction()
             .map_err(|e| format!("SQLite incremental tx failed: {e}"))?;
-        let sym_json = serde_json::to_string(&record.symbols).unwrap_or_else(|_| "[]".into());
-        let imp_json =
-            serde_json::to_string(&record.raw_imports).unwrap_or_else(|_| "[]".into());
-        let namespaces_json =
-            serde_json::to_string(&record.namespaces).unwrap_or_else(|_| "[]".into());
-        let type_refs_json =
-            serde_json::to_string(&record.type_refs).unwrap_or_else(|_| "[]".into());
-        tx.execute(
-            "INSERT INTO files (rel_path, language, mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(rel_path) DO UPDATE SET
-                language=excluded.language,
-                mtime_ms=excluded.mtime_ms,
-                is_god_file=excluded.is_god_file,
-                syntax_error_count=excluded.syntax_error_count,
-                has_designer_merged=excluded.has_designer_merged,
-                symbols_json=excluded.symbols_json,
-                raw_imports_json=excluded.raw_imports_json,
-                namespaces_json=excluded.namespaces_json,
-                type_refs_json=excluded.type_refs_json",
-            params![
-                record.rel_path,
-                record.language,
-                record.mtime_ms as i64,
-                i64::from(record.is_god_file),
-                record.syntax_error_count as i64,
-                i64::from(record.has_designer_merged),
-                sym_json,
-                imp_json,
-                namespaces_json,
-                type_refs_json
-            ],
-        )
-        .map_err(|e| format!("SQLite incremental upsert failed: {e}"))?;
-        tx.execute(
-            "DELETE FROM symbols_fts WHERE rel_path = ?1",
-            params![record.rel_path],
-        )
-        .map_err(|e| format!("SQLite incremental FTS delete failed: {e}"))?;
         {
-            let mut ins_fts = tx
-                .prepare("INSERT INTO symbols_fts (rel_path, symbol_name, kind) VALUES (?1, ?2, ?3)")
-                .map_err(|e| format!("SQLite prepare incremental FTS failed: {e}"))?;
-            for symbol in &record.symbols {
-                ins_fts
-                    .execute(params![record.rel_path, symbol.name, symbol.kind.label()])
-                    .map_err(|e| format!("SQLite incremental FTS insert failed: {e}"))?;
-            }
-        }
-        tx.execute("DELETE FROM edges WHERE from_rel = ?1", params![record.rel_path])
-            .map_err(|e| format!("SQLite delete edges failed: {e}"))?;
-        {
-            let mut ins = tx
+            let mut upsert_stmt = tx
+                .prepare(
+                    "INSERT INTO files (rel_path, language, mtime_ms, designer_mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(rel_path) DO UPDATE SET
+                        language=excluded.language,
+                        mtime_ms=excluded.mtime_ms,
+                        designer_mtime_ms=excluded.designer_mtime_ms,
+                        is_god_file=excluded.is_god_file,
+                        syntax_error_count=excluded.syntax_error_count,
+                        has_designer_merged=excluded.has_designer_merged,
+                        symbols_json=excluded.symbols_json,
+                        raw_imports_json=excluded.raw_imports_json,
+                        namespaces_json=excluded.namespaces_json,
+                        type_refs_json=excluded.type_refs_json",
+                )
+                .map_err(|e| format!("SQLite prepare incremental upsert failed: {e}"))?;
+            let mut del_edges = tx
+                .prepare("DELETE FROM edges WHERE from_rel = ?1")
+                .map_err(|e| format!("SQLite prepare delete edges failed: {e}"))?;
+            let mut ins_edge = tx
                 .prepare("INSERT INTO edges (from_rel, to_rel, kind, symbol_hint) VALUES (?1, ?2, ?3, ?4)")
                 .map_err(|e| format!("SQLite prepare edge failed: {e}"))?;
-            for (to_rel, kind, hint) in outgoing_edges {
-                ins.execute(params![record.rel_path, to_rel, kind, hint])
-                    .map_err(|e| format!("SQLite insert edge failed: {e}"))?;
+
+            for (record, outgoing_edges) in items {
+                let sym_json =
+                    serde_json::to_string(&record.symbols).unwrap_or_else(|_| "[]".into());
+                let imp_json =
+                    serde_json::to_string(&record.raw_imports).unwrap_or_else(|_| "[]".into());
+                let namespaces_json =
+                    serde_json::to_string(&record.namespaces).unwrap_or_else(|_| "[]".into());
+                let type_refs_json =
+                    serde_json::to_string(&record.type_refs).unwrap_or_else(|_| "[]".into());
+                upsert_stmt
+                    .execute(params![
+                        record.rel_path,
+                        record.language,
+                        record.mtime_ms as i64,
+                        record.designer_mtime_ms as i64,
+                        i64::from(record.is_god_file),
+                        record.syntax_error_count as i64,
+                        i64::from(record.has_designer_merged),
+                        sym_json,
+                        imp_json,
+                        namespaces_json,
+                        type_refs_json
+                    ])
+                    .map_err(|e| format!("SQLite incremental upsert failed: {e}"))?;
+                del_edges
+                    .execute(params![record.rel_path])
+                    .map_err(|e| format!("SQLite delete edges failed: {e}"))?;
+                for (to_rel, kind, hint) in outgoing_edges {
+                    ins_edge
+                        .execute(params![record.rel_path, to_rel, kind, hint])
+                        .map_err(|e| format!("SQLite insert edge failed: {e}"))?;
+                }
             }
         }
         tx.commit().map_err(|e| format!("SQLite edge commit failed: {e}"))
@@ -378,11 +451,12 @@ impl SqliteIndexStore {
         {
             let mut upsert_stmt = tx
                 .prepare(
-                    "INSERT INTO files (rel_path, language, mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    "INSERT INTO files (rel_path, language, mtime_ms, designer_mtime_ms, is_god_file, syntax_error_count, has_designer_merged, symbols_json, raw_imports_json, namespaces_json, type_refs_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                      ON CONFLICT(rel_path) DO UPDATE SET
                         language=excluded.language,
                         mtime_ms=excluded.mtime_ms,
+                        designer_mtime_ms=excluded.designer_mtime_ms,
                         is_god_file=excluded.is_god_file,
                         syntax_error_count=excluded.syntax_error_count,
                         has_designer_merged=excluded.has_designer_merged,
@@ -392,12 +466,6 @@ impl SqliteIndexStore {
                         type_refs_json=excluded.type_refs_json",
                 )
                 .map_err(|e| format!("SQLite prepare index upsert failed: {e}"))?;
-            let mut del_fts = tx
-                .prepare("DELETE FROM symbols_fts WHERE rel_path = ?1")
-                .map_err(|e| format!("SQLite prepare index FTS delete failed: {e}"))?;
-            let mut ins_fts = tx
-                .prepare("INSERT INTO symbols_fts (rel_path, symbol_name, kind) VALUES (?1, ?2, ?3)")
-                .map_err(|e| format!("SQLite prepare index FTS insert failed: {e}"))?;
             for record in records {
                 let sym_json =
                     serde_json::to_string(&record.symbols).unwrap_or_else(|_| "[]".into());
@@ -412,6 +480,7 @@ impl SqliteIndexStore {
                         record.rel_path,
                         record.language,
                         record.mtime_ms as i64,
+                        record.designer_mtime_ms as i64,
                         i64::from(record.is_god_file),
                         record.syntax_error_count as i64,
                         i64::from(record.has_designer_merged),
@@ -421,28 +490,11 @@ impl SqliteIndexStore {
                         type_refs_json
                     ])
                     .map_err(|e| format!("SQLite index upsert failed: {e}"))?;
-                del_fts
-                    .execute(params![record.rel_path])
-                    .map_err(|e| format!("SQLite index FTS delete failed: {e}"))?;
-                for symbol in &record.symbols {
-                    ins_fts
-                        .execute(params![
-                            record.rel_path,
-                            symbol.name,
-                            symbol.kind.label()
-                        ])
-                        .map_err(|e| format!("SQLite index FTS insert failed: {e}"))?;
-                }
             }
         }
         for path in &to_remove {
             tx.execute("DELETE FROM files WHERE rel_path = ?1", params![path])
                 .map_err(|e| format!("SQLite prune file failed: {e}"))?;
-            tx.execute(
-                "DELETE FROM symbols_fts WHERE rel_path = ?1",
-                params![path],
-            )
-            .map_err(|e| format!("SQLite prune FTS failed: {e}"))?;
         }
         tx.execute("DELETE FROM edges", [])
             .map_err(|e| format!("SQLite clear edges failed: {e}"))?;
@@ -493,41 +545,12 @@ impl SqliteIndexStore {
         tx.commit()
             .map_err(|e| format!("SQLite edge commit failed: {e}"))
     }
-
-    #[allow(dead_code)]
-    pub fn search_symbols_fts(&self, query: &str, limit: usize) -> Result<Vec<FtsSymbolHit>, String> {
-        let cleaned: String = query
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if cleaned.is_empty() {
-            return Ok(Vec::new());
-        }
-        let match_expr = format!("{cleaned}*");
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT rel_path, symbol_name, kind FROM symbols_fts WHERE symbol_name MATCH ?1 LIMIT ?2",
-            )
-            .map_err(|e| format!("SQLite fts prepare failed: {e}"))?;
-        let rows = stmt
-            .query_map(params![match_expr, limit as i64], |r| {
-                Ok(FtsSymbolHit {
-                    rel_path: r.get(0)?,
-                    symbol_name: r.get(1)?,
-                    kind: r.get(2)?,
-                })
-            })
-            .map_err(|e| format!("SQLite fts query failed: {e}"))?;
-        Ok(rows.flatten().collect())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph::SymbolKind;
-    use std::time::Instant;
 
     #[test]
     fn metadata_columns_migrate_and_roundtrip() {
@@ -537,6 +560,7 @@ mod tests {
                 rel_path TEXT PRIMARY KEY,
                 language TEXT NOT NULL,
                 mtime_ms INTEGER NOT NULL,
+                designer_mtime_ms INTEGER NOT NULL DEFAULT 0,
                 is_god_file INTEGER NOT NULL DEFAULT 0,
                 syntax_error_count INTEGER NOT NULL DEFAULT 0,
                 has_designer_merged INTEGER NOT NULL DEFAULT 0,
@@ -550,6 +574,7 @@ mod tests {
             rel_path: "src/entry.cs".into(),
             language: "csharp".into(),
             mtime_ms: 10,
+            designer_mtime_ms: 0,
             is_god_file: false,
             syntax_error_count: 0,
             has_designer_merged: false,
@@ -576,6 +601,7 @@ mod tests {
             rel_path: "src/AuthService.cs".into(),
             language: "csharp".into(),
             mtime_ms: 100,
+            designer_mtime_ms: 0,
             is_god_file: false,
             syntax_error_count: 0,
             has_designer_merged: false,
@@ -593,6 +619,7 @@ mod tests {
             rel_path: "src/BillingRepo.cs".into(),
             language: "csharp".into(),
             mtime_ms: 100,
+            designer_mtime_ms: 0,
             is_god_file: false,
             syntax_error_count: 0,
             has_designer_merged: false,
@@ -629,11 +656,7 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all["src/AuthService.cs"].mtime_ms, 200);
         assert_eq!(all["src/BillingRepo.cs"].mtime_ms, 100);
-
-        let t0 = Instant::now();
-        let hits = store.search_symbols_fts("Auth", 10).unwrap();
-        assert!(t0.elapsed().as_millis() < 10);
-        assert!(hits.iter().any(|h| h.symbol_name == "AuthenticateToken"));
+        assert!(all["src/AuthService.cs"].symbols.iter().any(|s| s.name == "AuthenticateToken"));
     }
 
     #[test]
@@ -643,6 +666,7 @@ mod tests {
             rel_path: "src/entry.ts".into(),
             language: "typescript".into(),
             mtime_ms: 100,
+            designer_mtime_ms: 0,
             is_god_file: false,
             syntax_error_count: 0,
             has_designer_merged: false,
@@ -681,16 +705,9 @@ mod tests {
             )
             .is_err());
 
-        assert_eq!(store.load_all_files().unwrap()["src/entry.ts"].mtime_ms, 100);
-        assert!(store
-            .search_symbols_fts("Original", 10)
-            .unwrap()
-            .iter()
-            .any(|hit| hit.symbol_name == "OriginalSymbol"));
-        assert!(store
-            .search_symbols_fts("Replacement", 10)
-            .unwrap()
-            .is_empty());
+        let loaded = store.load_all_files().unwrap();
+        assert_eq!(loaded["src/entry.ts"].mtime_ms, 100);
+        assert_eq!(loaded["src/entry.ts"].symbols[0].name, "OriginalSymbol");
         let targets = {
             let mut stmt = store
                 .conn
@@ -711,6 +728,7 @@ mod tests {
             rel_path: "src/entry.ts".into(),
             language: "typescript".into(),
             mtime_ms: 100,
+            designer_mtime_ms: 0,
             is_god_file: false,
             syntax_error_count: 0,
             has_designer_merged: false,
@@ -773,5 +791,43 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(targets, vec!["src/old-target.ts"]);
+    }
+
+    #[test]
+    fn p2_cache_paths_use_sha256_in_private_dir() {
+        let p = SqliteIndexStore::db_path_for_root(Path::new(r"D:\some\repo"));
+        assert!(!p.starts_with(std::env::temp_dir()), "cache must not live in temp_dir: {p:?}");
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        assert_eq!(stem.len(), 32, "expected 32-char sha256 hex stem, got {stem}");
+    }
+
+    #[test]
+    fn p3_sqlite_drops_symbols_fts_and_sets_busy_timeout() {
+        let store = SqliteIndexStore::open_in_memory().unwrap();
+        let has_fts: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'symbols_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_fts, 0, "unused symbols_fts table must be dropped");
+        let busy_ms: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(busy_ms >= 5000, "expected busy_timeout >= 5000ms, got {busy_ms}");
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO files (rel_path, language, mtime_ms, symbols_json, raw_imports_json) VALUES ('bad.ts', 'typescript', 1, 'NOT_JSON', '[]')",
+                [],
+            )
+            .unwrap();
+        // Corrupt row should be treated as cache miss / excluded rather than silently empty
+        let loaded = store.load_all_files().unwrap();
+        assert!(!loaded.contains_key("bad.ts"), "corrupt row must not appear as valid cache hit");
     }
 }

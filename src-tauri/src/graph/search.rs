@@ -76,6 +76,12 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
     parsed
 }
 
+pub const MAX_SEARCH_LIMIT: usize = 200;
+
+pub fn clamp_search_limit(limit: usize) -> usize {
+    limit.min(MAX_SEARCH_LIMIT)
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchFileMeta {
     pub file_id: FileId,
@@ -162,6 +168,7 @@ impl SearchIndex {
     }
 
     pub fn search(&self, files: &[FileNode], query: &str, limit: usize) -> Vec<SearchHit> {
+        let limit = clamp_search_limit(limit);
         if limit == 0 || self.entries.is_empty() {
             return Vec::new();
         }
@@ -222,13 +229,71 @@ impl SearchIndex {
         let terms_lower = pq.terms.to_ascii_lowercase();
         let single_term = !terms_lower.contains(' ');
 
+        #[derive(Clone, Eq, PartialEq)]
         struct ScoredRef {
             file_id: FileId,
             symbol_idx: Option<usize>,
             score: i32,
+            rel_path_idx: FileId,
         }
 
-        let mut hits: Vec<ScoredRef> = Vec::with_capacity(limit.saturating_mul(4).min(1024));
+        // Max-heap by "worst" item (lowest score, highest rel_path, highest symbol_idx)
+        // so heap.peek() is always the worst of the top-K candidates to evict.
+        let cmp_better = |a: &ScoredRef, b: &ScoredRef| {
+            b.score.cmp(&a.score).then_with(|| {
+                let ap = files.get(a.rel_path_idx).map_or("", |f| f.rel_path.as_str());
+                let bp = files.get(b.rel_path_idx).map_or("", |f| f.rel_path.as_str());
+                ap.cmp(bp).then_with(|| a.symbol_idx.cmp(&b.symbol_idx))
+            })
+        };
+
+        // Use a bounded vector/heap only pushing when better than threshold once full,
+        // or maintaining bounded BinaryHeap via wrapper.
+        struct WorstFirst<'a> {
+            item: ScoredRef,
+            files: &'a [FileNode],
+        }
+        impl Eq for WorstFirst<'_> {}
+        impl PartialEq for WorstFirst<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.item == other.item
+            }
+        }
+        impl Ord for WorstFirst<'_> {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Reverse of cmp_better: worst item is Ordering::Greater so BinaryHeap puts worst at peek()
+                other.item.score.cmp(&self.item.score).then_with(|| {
+                    let ap = self
+                        .files
+                        .get(self.item.rel_path_idx)
+                        .map_or("", |f| f.rel_path.as_str());
+                    let bp = other
+                        .files
+                        .get(other.item.rel_path_idx)
+                        .map_or("", |f| f.rel_path.as_str());
+                    ap.cmp(bp).then_with(|| self.item.symbol_idx.cmp(&other.item.symbol_idx))
+                })
+            }
+        }
+        impl PartialOrd for WorstFirst<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap: std::collections::BinaryHeap<WorstFirst<'_>> =
+            std::collections::BinaryHeap::with_capacity(limit + 1);
+
+        let mut push_candidate = |cand: ScoredRef| {
+            if heap.len() < limit {
+                heap.push(WorstFirst { item: cand, files });
+            } else if let Some(worst) = heap.peek() {
+                if cmp_better(&cand, &worst.item) == std::cmp::Ordering::Less {
+                    heap.pop();
+                    heap.push(WorstFirst { item: cand, files });
+                }
+            }
+        };
 
         for meta in &self.entries {
             if !Self::matches_filters(meta, &pq) {
@@ -259,10 +324,11 @@ impl SearchIndex {
                         total += 180;
                     }
                 }
-                hits.push(ScoredRef {
+                push_candidate(ScoredRef {
                     file_id: f.id,
                     symbol_idx: None,
                     score: total,
+                    rel_path_idx: f.id,
                 });
             }
 
@@ -275,28 +341,18 @@ impl SearchIndex {
                             total += 320;
                         }
                     }
-                    hits.push(ScoredRef {
+                    push_candidate(ScoredRef {
                         file_id: f.id,
                         symbol_idx: Some(idx),
                         score: total,
+                        rel_path_idx: f.id,
                     });
                 }
             }
         }
 
-        let cmp_hits = |a: &ScoredRef, b: &ScoredRef| {
-            b.score.cmp(&a.score).then_with(|| {
-                let ap = files.get(a.file_id).map_or("", |f| f.rel_path.as_str());
-                let bp = files.get(b.file_id).map_or("", |f| f.rel_path.as_str());
-                ap.cmp(bp).then_with(|| a.symbol_idx.cmp(&b.symbol_idx))
-            })
-        };
-
-        if hits.len() > limit {
-            hits.select_nth_unstable_by(limit - 1, cmp_hits);
-            hits.truncate(limit);
-        }
-        hits.sort_unstable_by(cmp_hits);
+        let mut hits: Vec<ScoredRef> = heap.into_iter().map(|w| w.item).collect();
+        hits.sort_unstable_by(cmp_better);
 
         hits.into_iter()
             .filter_map(|h| {
@@ -521,5 +577,18 @@ mod tests {
                 filtered_elapsed_us
             );
         }
+    }
+
+    #[test]
+    fn p3_search_clamps_limit_and_matches_top_k_min_heap() {
+        assert_eq!(clamp_search_limit(5000), 200);
+        let g = make_sample_graph();
+        let all = g.search("Order", 10);
+        let top2 = g.search("Order", 2);
+        assert_eq!(top2.len(), 2.min(all.len()));
+        assert_eq!(
+            top2.iter().map(|h| (&h.rel_path, h.symbol.as_ref().map(|s| &s.name))).collect::<Vec<_>>(),
+            all.iter().take(2).map(|h| (&h.rel_path, h.symbol.as_ref().map(|s| &s.name))).collect::<Vec<_>>()
+        );
     }
 }

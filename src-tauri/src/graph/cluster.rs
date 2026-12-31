@@ -35,7 +35,7 @@ pub struct ClusterNode {
     pub external_used_by: usize,
     pub cycle_count: usize,
     pub god_count: usize,
-    pub file_ids: Vec<FileId>,
+    pub entry_file_id: Option<FileId>,
     pub x: f32,
     pub y: f32,
 }
@@ -69,8 +69,8 @@ pub fn cluster_path_for_rel(rel_path: &str, depth: usize) -> String {
     dir_parts[..take_n].join("/")
 }
 
-pub fn build_cluster_graph(g: &CodeGraph, depth: usize) -> ClusterGraphPayload {
-    let cycle_groups = g.find_cycle_groups();
+pub fn build_cluster_topology(g: &CodeGraph, depth: usize) -> ClusterGraphPayload {
+    let cycle_groups = g.cached_cycle_groups();
     let mut file_to_scc: HashMap<FileId, usize> = HashMap::new();
     for (idx, grp) in cycle_groups.iter().enumerate() {
         for &fid in grp {
@@ -122,12 +122,13 @@ pub fn build_cluster_graph(g: &CodeGraph, depth: usize) -> ClusterGraphPayload {
         }
     }
 
-    let mut clusters: Vec<ClusterNode> = cluster_files
+    let clusters: Vec<ClusterNode> = cluster_files
         .into_iter()
         .map(|(cpath, fids)| {
             let mut symbol_count = 0usize;
             let mut cycle_count = 0usize;
             let mut god_count = 0usize;
+            let entry_file_id = fids.first().copied();
             for &fid in &fids {
                 if let Some(f) = g.files.get(fid) {
                     symbol_count += f.symbols.len();
@@ -151,7 +152,7 @@ pub fn build_cluster_graph(g: &CodeGraph, depth: usize) -> ClusterGraphPayload {
                 external_used_by: ext_used_by.get(&cpath).copied().unwrap_or(0),
                 cycle_count,
                 god_count,
-                file_ids: fids,
+                entry_file_id,
                 x: 0.0,
                 y: 0.0,
             }
@@ -168,33 +169,39 @@ pub fn build_cluster_graph(g: &CodeGraph, depth: usize) -> ClusterGraphPayload {
         })
         .collect();
 
-    // Compute layered layout center coordinates once inside build_cluster_graph
-    let mut id_map = HashMap::with_capacity(clusters.len());
-    let mut layout_nodes = Vec::with_capacity(clusters.len());
-    for (idx, c) in clusters.iter().enumerate() {
-        let cid = idx as u32;
-        id_map.insert(c.id.clone(), cid);
-        let flags = u32::from(c.cycle_count > 0) | (u32::from(c.god_count > 0) << 1);
-        layout_nodes.push((cid, 210.0f32, 56.0f32, flags));
-    }
-    let mut layout_edges = Vec::with_capacity(edges.len());
-    for e in &edges {
-        if let (Some(&u), Some(&v)) = (id_map.get(&e.from_cluster), id_map.get(&e.to_cluster)) {
-            layout_edges.push((u, v, e.weight as u32, u32::from(e.has_cycle)));
-        }
-    }
-    let (rects, _) = crate::graph::layout::compute_layered_layout(&layout_nodes, &layout_edges);
-    for (c, r) in clusters.iter_mut().zip(rects.iter()) {
-        c.x = r.x + r.w * 0.5;
-        c.y = r.y + r.h * 0.5;
-    }
-
     ClusterGraphPayload {
         clusters,
         edges,
         total_files: g.files.len(),
         total_edges,
     }
+}
+
+pub fn build_cluster_graph(g: &CodeGraph, depth: usize) -> ClusterGraphPayload {
+    let mut payload = build_cluster_topology(g, depth);
+
+    // Compute layered layout center coordinates once inside build_cluster_graph
+    let mut id_map = HashMap::with_capacity(payload.clusters.len());
+    let mut layout_nodes = Vec::with_capacity(payload.clusters.len());
+    for (idx, c) in payload.clusters.iter().enumerate() {
+        let cid = idx as u32;
+        id_map.insert(c.id.clone(), cid);
+        let flags = u32::from(c.cycle_count > 0) | (u32::from(c.god_count > 0) << 1);
+        layout_nodes.push((cid, 210.0f32, 56.0f32, flags));
+    }
+    let mut layout_edges = Vec::with_capacity(payload.edges.len());
+    for e in &payload.edges {
+        if let (Some(&u), Some(&v)) = (id_map.get(&e.from_cluster), id_map.get(&e.to_cluster)) {
+            layout_edges.push((u, v, e.weight as u32, u32::from(e.has_cycle)));
+        }
+    }
+    let (rects, _) = crate::graph::layout::compute_layered_layout(&layout_nodes, &layout_edges);
+    for (c, r) in payload.clusters.iter_mut().zip(rects.iter()) {
+        c.x = r.x + r.w * 0.5;
+        c.y = r.y + r.h * 0.5;
+    }
+
+    payload
 }
 
 #[derive(Default)]
@@ -207,6 +214,22 @@ struct DirNode {
     cycle_count: usize,
     god_count: usize,
     syntax_error_count: usize,
+}
+
+impl Drop for DirNode {
+    fn drop(&mut self) {
+        let mut stack: Vec<BTreeMap<String, DirNode>> = Vec::new();
+        if !self.children_dirs.is_empty() {
+            stack.push(std::mem::take(&mut self.children_dirs));
+        }
+        while let Some(map) = stack.pop() {
+            for (_, mut child) in map {
+                if !child.children_dirs.is_empty() {
+                    stack.push(std::mem::take(&mut child.children_dirs));
+                }
+            }
+        }
+    }
 }
 
 pub fn flatten_workspace_tree(
@@ -270,70 +293,104 @@ pub fn flatten_workspace_tree(
         cur.files.push((file_name[0].to_string(), f.id));
     }
 
-    fn emit_node(
-        node: &DirNode,
+    enum TreeItem<'a> {
+        Dir {
+            dir_name: &'a str,
+            child: &'a DirNode,
+            full_path: String,
+            depth: usize,
+        },
+        File {
+            fname: &'a str,
+            fid: FileId,
+            depth: usize,
+        },
+    }
+
+    fn push_children<'a>(
+        node: &'a DirNode,
         prefix: &str,
         depth: usize,
-        g: &CodeGraph,
-        expanded_dirs: &HashSet<String>,
-        cycle_files: &HashSet<FileId>,
-        out: &mut Vec<WorkspaceTreeRow>,
+        stack: &mut Vec<TreeItem<'a>>,
     ) {
-        for (dir_name, child) in &node.children_dirs {
+        let mut sorted_files: Vec<(&str, FileId)> =
+            node.files.iter().map(|(n, id)| (n.as_str(), *id)).collect();
+        sorted_files.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (fname, fid) in sorted_files.into_iter().rev() {
+            stack.push(TreeItem::File { fname, fid, depth });
+        }
+        for (dir_name, child) in node.children_dirs.iter().rev() {
             let full_path = if prefix.is_empty() {
                 dir_name.clone()
             } else {
                 format!("{prefix}/{dir_name}")
             };
-            let is_expanded = expanded_dirs.contains(&full_path);
-            let has_children = !child.children_dirs.is_empty() || !child.files.is_empty();
-            out.push(WorkspaceTreeRow {
-                id: format!("dir:{full_path}"),
-                name: dir_name.clone(),
-                path: full_path.clone(),
-                kind: "dir".to_string(),
+            stack.push(TreeItem::Dir {
+                dir_name: dir_name.as_str(),
+                child,
+                full_path,
                 depth,
-                file_id: None,
-                file_count: child.file_count,
-                import_count: child.import_count,
-                used_by_count: child.used_by_count,
-                cycle_count: child.cycle_count,
-                god_count: child.god_count,
-                syntax_error_count: child.syntax_error_count,
-                has_children,
-                is_expanded,
             });
-            if is_expanded {
-                emit_node(child, &full_path, depth + 1, g, expanded_dirs, cycle_files, out);
-            }
-        }
-
-        let mut sorted_files = node.files.clone();
-        sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (fname, fid) in sorted_files {
-            if let Some(f) = g.files.get(fid) {
-                out.push(WorkspaceTreeRow {
-                    id: format!("file:{fid}"),
-                    name: fname,
-                    path: f.rel_path.clone(),
-                    kind: "file".to_string(),
-                    depth,
-                    file_id: Some(fid),
-                    file_count: 1,
-                    import_count: g.imports.get(&fid).map_or(0, |v| v.len()),
-                    used_by_count: g.used_by.get(&fid).map_or(0, |v| v.len()),
-                    cycle_count: usize::from(cycle_files.contains(&fid)),
-                    god_count: usize::from(f.is_god_file),
-                    syntax_error_count: f.syntax_error_count,
-                    has_children: false,
-                    is_expanded: false,
-                });
-            }
         }
     }
 
     let mut rows = Vec::new();
-    emit_node(&root, "", 0, g, &effective_expanded, &cycle_files, &mut rows);
+    let mut stack: Vec<TreeItem<'_>> = Vec::new();
+    push_children(&root, "", 0, &mut stack);
+
+    while let Some(item) = stack.pop() {
+        match item {
+            TreeItem::Dir {
+                dir_name,
+                child,
+                full_path,
+                depth,
+            } => {
+                let is_expanded = effective_expanded.contains(&full_path);
+                let has_children = !child.children_dirs.is_empty() || !child.files.is_empty();
+                rows.push(WorkspaceTreeRow {
+                    id: format!("dir:{full_path}"),
+                    name: dir_name.to_string(),
+                    path: full_path.clone(),
+                    kind: "dir".to_string(),
+                    depth,
+                    file_id: None,
+                    file_count: child.file_count,
+                    import_count: child.import_count,
+                    used_by_count: child.used_by_count,
+                    cycle_count: child.cycle_count,
+                    god_count: child.god_count,
+                    syntax_error_count: child.syntax_error_count,
+                    has_children,
+                    is_expanded,
+                });
+                if is_expanded {
+                    push_children(child, &full_path, depth + 1, &mut stack);
+                }
+            }
+            TreeItem::File { fname, fid, depth } => {
+                if let Some(f) = g.files.get(fid) {
+                    rows.push(WorkspaceTreeRow {
+                        id: format!("file:{fid}"),
+                        name: fname.to_string(),
+                        path: f.rel_path.clone(),
+                        kind: "file".to_string(),
+                        depth,
+                        file_id: Some(fid),
+                        file_count: 1,
+                        import_count: g.imports.get(&fid).map_or(0, |v| v.len()),
+                        used_by_count: g.used_by.get(&fid).map_or(0, |v| v.len()),
+                        cycle_count: usize::from(cycle_files.contains(&fid)),
+                        god_count: usize::from(f.is_god_file),
+                        syntax_error_count: f.syntax_error_count,
+                        has_children: false,
+                        is_expanded: false,
+                    });
+                }
+            }
+        }
+    }
+
     rows
 }
 
@@ -449,5 +506,34 @@ mod tests {
         let payload = build_cluster_graph(&g, 1);
         assert_eq!(payload.clusters.len(), 3);
         assert_eq!(payload.edges.len(), 1);
+    }
+
+    #[test]
+    fn p3_cluster_emit_node_iterative_handles_deep_nesting() {
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut g = CodeGraph::default();
+                let mut rel = String::new();
+                let mut expanded = HashSet::new();
+                let mut acc = String::new();
+                for i in 0..350 {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    let seg = format!("d{i}");
+                    acc.push_str(&seg);
+                    expanded.insert(acc.clone());
+                    rel.push_str(&seg);
+                    rel.push('/');
+                }
+                rel.push_str("leaf.ts");
+                g.files.push(make_file(0, &rel, "typescript"));
+                g.rebuild_adjacency(vec![]);
+                let rows = flatten_workspace_tree(&g, &expanded, None);
+                assert_eq!(rows.len(), 351);
+            })
+            .unwrap();
+        handle.join().expect("deep directory nesting must not stack overflow");
     }
 }

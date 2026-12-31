@@ -6,6 +6,7 @@ const FAST_LAYOUT_EDGE_THRESHOLD = 2500;
 const NODE_WIDTH = 276;
 const NODE_GAP = 48;
 const LAYER_GAP = 150;
+const MAX_NODES_PER_COLUMN = 35;
 
 export function shouldUseFastFullGraphLayout(
   files: FileNodeInfo[],
@@ -79,12 +80,26 @@ export function layoutLargeFullGraph(
   }
 
   const positions = new Map<string, ElkPoint>();
-  for (const [layer, column] of columns) {
-    let y = 0;
-    for (const file of column) {
-      positions.set(String(file.id), { x: layer * (NODE_WIDTH + LAYER_GAP), y });
-      y += Math.max(80, estimateHeight(file)) + NODE_GAP;
+  const sortedLayers = [...columns.keys()].sort((a, b) => a - b);
+  let nextCol = Number.NEGATIVE_INFINITY;
+
+  for (const layer of sortedLayers) {
+    const column = columns.get(layer) ?? [];
+    const baseCol = Math.max(layer, nextCol);
+    const chunkCount = Math.max(1, Math.ceil(column.length / MAX_NODES_PER_COLUMN));
+
+    for (let chunkIdx = 0; chunkIdx < chunkCount; chunkIdx += 1) {
+      const start = chunkIdx * MAX_NODES_PER_COLUMN;
+      const chunk = column.slice(start, start + MAX_NODES_PER_COLUMN);
+      const x = (baseCol + chunkIdx) * (NODE_WIDTH + LAYER_GAP);
+      let y = 0;
+      for (const file of chunk) {
+        positions.set(String(file.id), { x, y });
+        y += Math.max(80, estimateHeight(file)) + NODE_GAP;
+      }
     }
+
+    nextCol = baseCol + chunkCount;
   }
 
   return { positions, edgeSections: new Map() };

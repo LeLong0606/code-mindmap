@@ -45,7 +45,7 @@ export type ClusterNodePayload = {
   externalUsedBy: number;
   cycleCount: number;
   godCount: number;
-  fileIds: number[];
+  entryFileId: number | null;
   x?: number;
   y?: number;
 };
@@ -76,19 +76,6 @@ export type DsmMatrixPayload = {
   labels: string[];
   cells: DsmCellPayload[];
   cycleEdgeCount: number;
-};
-
-export type LicenseStatusPayload = {
-  tier: 'free' | 'pro' | 'team' | 'enterprise';
-  valid: boolean;
-  perpetualFallbackActive: boolean;
-  customer?: string | null;
-  expiresAt?: number | null;
-  fallbackMaxVersion?: string | null;
-  macroUnlocked: boolean;
-  dsmUnlocked: boolean;
-  mcpUnlocked: boolean;
-  message: string;
 };
 
 export type HealthFileEntry = {

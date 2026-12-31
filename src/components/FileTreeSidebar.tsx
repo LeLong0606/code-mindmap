@@ -23,6 +23,11 @@ export function FileTreeSidebar({
   const [, setExpandedDirs] = useState<Set<string>>(() => new Set());
   const expandedRef = useRef<Set<string>>(new Set());
   const [filterText, setFilterText] = useState('');
+  const filterRef = useRef(filterText);
+  filterRef.current = filterText;
+  const workspaceKeyRef = useRef(workspaceKey);
+  workspaceKeyRef.current = workspaceKey;
+  const lastMountedWorkspaceRef = useRef<{ workspaceKey: string; filterText: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const parentRef = useRef<HTMLDivElement | null>(null);
   const reqSeqRef = useRef(0);
@@ -54,18 +59,26 @@ export function FileTreeSidebar({
     const initial = new Set<string>();
     expandedRef.current = initial;
     setExpandedDirs(initial);
+    filterRef.current = '';
     setFilterText('');
+    lastMountedWorkspaceRef.current = { workspaceKey, filterText: '' };
     void fetchTree(initial, '');
   }, [workspaceKey, fetchTree]);
 
   // Refresh tree counts when background Roslyn enriches edges, preserving expanded folders
   useEffect(() => {
     if (refreshToken === 0) return;
-    void fetchTree(expandedRef.current, filterText);
-  }, [refreshToken, fetchTree, filterText]);
+    void fetchTree(expandedRef.current, filterRef.current);
+  }, [refreshToken, fetchTree]);
 
   // Debounced server-side tree filter so collapsed directories also match
   useEffect(() => {
+    const last = lastMountedWorkspaceRef.current;
+    if (last && last.workspaceKey === workspaceKeyRef.current && last.filterText === filterText) {
+      return;
+    }
+    lastMountedWorkspaceRef.current = { workspaceKey: workspaceKeyRef.current, filterText };
+
     const timer = window.setTimeout(() => {
       void fetchTree(expandedRef.current, filterText);
     }, 120);
@@ -79,9 +92,9 @@ export function FileTreeSidebar({
       else next.add(dirPath);
       expandedRef.current = next;
       setExpandedDirs(next);
-      void fetchTree(next, filterText);
+      void fetchTree(next, filterRef.current);
     },
-    [fetchTree, filterText]
+    [fetchTree]
   );
 
   const virtualizer = useVirtualizer({

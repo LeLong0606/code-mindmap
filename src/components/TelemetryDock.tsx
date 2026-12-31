@@ -19,6 +19,7 @@ export type TelemetryDockProps = {
   onClearLogs: () => void;
   moduleLoads: readonly ModuleLoadItem[];
   previewFile: FileContentPayload | null;
+  workspaceKey?: string;
   highlightRange: [number, number] | null;
   themeMode: 'dark' | 'light';
   health: WorkspaceHealthPayload | null;
@@ -45,6 +46,7 @@ export function TelemetryDock({
   onClearLogs,
   moduleLoads,
   previewFile,
+  workspaceKey = '',
   highlightRange,
   themeMode,
   health,
@@ -216,6 +218,7 @@ export function TelemetryDock({
           >
             <CodePreview
               file={previewFile}
+              workspaceKey={workspaceKey}
               highlightRange={highlightRange}
               themeMode={themeMode}
             />

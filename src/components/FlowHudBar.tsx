@@ -1,4 +1,4 @@
-import { Activity, Maximize2, PanelBottomClose, PanelBottomOpen, Radio } from 'lucide-react';
+import { Activity, Maximize2, PanelBottomClose, PanelBottomOpen, Pause, Play, Radio } from 'lucide-react';
 import type { FlowHudStats, FlowMode } from '../utils/neuralFlowEngine.ts';
 
 export type FlowHudBarProps = {
@@ -7,6 +7,8 @@ export type FlowHudBarProps = {
   onChangeMode: (mode: FlowMode) => void;
   autoFocusLive: boolean;
   onToggleAutoFocusLive: () => void;
+  motionPaused: boolean;
+  onToggleMotionPaused: () => void;
   dockOpen: boolean;
   onToggleDock: () => void;
   onFitView: () => void;
@@ -26,6 +28,8 @@ export function FlowHudBar({
   onChangeMode,
   autoFocusLive,
   onToggleAutoFocusLive,
+  motionPaused,
+  onToggleMotionPaused,
   dockOpen,
   onToggleDock,
   onFitView,
@@ -155,6 +159,32 @@ export function FlowHudBar({
         >
           <Radio className="h-3 w-3" />
           Auto-Focus
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleMotionPaused}
+          className="inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[10.5px] transition"
+          style={{
+            background: motionPaused ? 'rgba(251, 191, 36, 0.14)' : 'transparent',
+            borderColor: motionPaused
+              ? 'rgba(251, 191, 36, 0.45)'
+              : 'rgba(148, 163, 184, 0.2)',
+            color: motionPaused ? '#FBBF24' : '#94A3B8',
+          }}
+          title={motionPaused ? 'Resume Neural Flow animation' : 'Pause Neural Flow animation'}
+        >
+          {motionPaused ? (
+            <>
+              <Play className="h-3 w-3" />
+              Play
+            </>
+          ) : (
+            <>
+              <Pause className="h-3 w-3" />
+              Pause
+            </>
+          )}
         </button>
 
         <button

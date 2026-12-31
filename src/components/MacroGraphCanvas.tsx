@@ -62,7 +62,6 @@ export function MacroGraphCanvas({
         });
 
         const g6Data = toG6ComboData(clusterPayload);
-        const isDark = themeModeRef.current === 'dark';
 
         graphRef.current?.destroy();
         graphRef.current = null;
@@ -127,8 +126,11 @@ export function MacroGraphCanvas({
             style: {
               padding: 18,
               radius: 12,
-              fill: isDark ? 'rgba(217, 119, 87, 0.05)' : 'rgba(217, 119, 87, 0.06)',
-              stroke: isDark ? '#3F3E3A' : '#D6D3CD',
+              fill: () =>
+                themeModeRef.current === 'dark'
+                  ? 'rgba(217, 119, 87, 0.05)'
+                  : 'rgba(217, 119, 87, 0.06)',
+              stroke: () => (themeModeRef.current === 'dark' ? '#3F3E3A' : '#D6D3CD'),
               labelText: (d) => String((d.data as { label?: string } | undefined)?.label ?? d.id),
               labelFill: () => (themeModeRef.current === 'dark' ? '#A5A39D' : '#57534E'),
               labelFontSize: 11,
@@ -158,8 +160,8 @@ export function MacroGraphCanvas({
         graph.on('node:dblclick', (evt) => {
           const cid = (evt as { target?: { id?: string } }).target?.id;
           const cluster = payloadRef.current?.clusters.find((c) => c.id === cid);
-          if (cluster && cluster.fileIds.length > 0) {
-            onDrillDownRef.current(cluster.fileIds[0]);
+          if (cluster && cluster.entryFileId !== null) {
+            onDrillDownRef.current(cluster.entryFileId);
           }
         });
 

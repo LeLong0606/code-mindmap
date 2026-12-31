@@ -160,9 +160,19 @@ pub fn parse_config_xml(xml: &str, source_rel: &str) -> Vec<VirtualResourceRef> 
 }
 
 pub fn extract_sql_proc_literals(source: &str, source_rel: &str) -> Vec<VirtualResourceRef> {
+    const MAX_SQL_SCAN_BYTES: usize = 512 * 1024;
+    let slice = if source.len() > MAX_SQL_SCAN_BYTES {
+        let mut end = MAX_SQL_SCAN_BYTES;
+        while end > 0 && !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        &source[..end]
+    } else {
+        source
+    };
     let mut found = HashSet::new();
     let mut out = Vec::new();
-    let bytes = source.as_bytes();
+    let bytes = slice.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
@@ -176,7 +186,7 @@ pub fn extract_sql_proc_literals(source: &str, source_rel: &str) -> Vec<VirtualR
                 i += 1;
             }
             if i < bytes.len() {
-                let lit = &source[start..i];
+                let lit = &slice[start..i];
                 let trimmed = lit.trim();
                 let upper = trimmed.to_ascii_uppercase();
                 let candidate = if upper.starts_with("EXEC ") {
@@ -286,5 +296,21 @@ mod tests {
         let sql_refs = extract_sql_proc_literals(cs_src, "Process/Billing.cs");
         assert!(sql_refs.iter().any(|r| r.target_name == "sp:sp_UpdateInvoice"));
         assert!(sql_refs.iter().any(|r| r.target_name == "sp:usp_SyncStock"));
+    }
+
+    #[test]
+    fn p6_extract_sql_proc_literals_respects_512kb_cap() {
+        let mut src = String::from(r#"var first = "sp_InsideLimit";"#);
+        src.push('\n');
+        while src.len() < 520 * 1024 {
+            src.push_str("// filler padding line for 512kb limit\n");
+        }
+        src.push_str(r#"var second = "sp_BeyondLimit";"#);
+        let refs = extract_sql_proc_literals(&src, "Data/Repo.cs");
+        assert!(refs.iter().any(|r| r.target_name == "sp:sp_InsideLimit"));
+        assert!(
+            !refs.iter().any(|r| r.target_name == "sp:sp_BeyondLimit"),
+            "extract_sql_proc_literals must stop at 512 KB"
+        );
     }
 }

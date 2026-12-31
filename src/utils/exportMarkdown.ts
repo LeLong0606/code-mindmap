@@ -35,12 +35,39 @@ export function defaultMarkdownFilename(workspacePath: string, modeSlug: string)
   return `${base}-${mode}-${date}.md`;
 }
 
-function escapeMermaidLabel(text: string): string {
-  return text.replace(/[\r\n]+/g, ' ').replace(/"/g, '&quot;').trim();
+export function escapeMermaidLabel(text: string): string {
+  return text
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/%{2,}/g, ' ')
+    .replace(/[`"]/g, "'")
+    .replace(/</g, '‹')
+    .replace(/>/g, '›')
+    .replace(/#/g, '')
+    .replace(/;/g, ',')
+    .replace(/\[/g, '(')
+    .replace(/\]/g, ')')
+    .trim();
 }
 
-function escapeMarkdownCell(text: string): string {
-  return text.replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
+export function escapeMarkdownCell(text: string): string {
+  return text
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\|/g, '\\|')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/`/g, '\\`')
+    .trim();
+}
+
+export function wrapCodeSpan(text: string): string {
+  const cleaned = text.replace(/[\r\n]+/g, ' ').trim();
+  const runs = cleaned.match(/`+/g);
+  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 0;
+  const fence = '`'.repeat(maxRun + 1);
+  if (cleaned.startsWith('`') || cleaned.endsWith('`')) {
+    return `${fence} ${cleaned} ${fence}`;
+  }
+  return `${fence}${cleaned}${fence}`;
 }
 
 function splitPath(relPath: string): { dir: string; name: string } {
@@ -94,11 +121,13 @@ export function buildGraphMarkdown({
   const generatedAt = new Date().toISOString();
 
   const lines: string[] = [];
-  lines.push(`# Code MindMap — ${workspaceName}`);
+  lines.push(`# Code MindMap — ${escapeMarkdownCell(workspaceName)}`);
   lines.push('');
-  lines.push(`- **Workspace:** \`${workspacePath}\``);
+  lines.push(`- **Workspace:** ${wrapCodeSpan(escapeMarkdownCell(workspacePath))}`);
   lines.push(
-    `- **View Mode:** ${viewMode}${filters.length > 0 ? ` (${filters.join(', ')})` : ''}`
+    `- **View Mode:** ${escapeMarkdownCell(viewMode)}${
+      filters.length > 0 ? ` (${filters.map(escapeMarkdownCell).join(', ')})` : ''
+    }`
   );
   lines.push(`- **Generated:** ${generatedAt}`);
   lines.push(
@@ -206,7 +235,7 @@ export function buildGraphMarkdown({
       lines.push('');
       for (const f of hubs) {
         lines.push(
-          `- \`${f.relPath}\` — **${f.usedByCount}** callers, ${f.importCount} imports`
+          `- ${wrapCodeSpan(escapeMarkdownCell(f.relPath))} — **${f.usedByCount}** callers, ${f.importCount} imports`
         );
       }
       lines.push('');
@@ -219,7 +248,7 @@ export function buildGraphMarkdown({
         const names = group
           .map((id) => nodeByFileId.get(id)?.data.file.relPath ?? `#${id}`)
           .sort()
-          .map((p) => `\`${p}\``)
+          .map((p) => wrapCodeSpan(escapeMarkdownCell(p)))
           .join(' ↔ ');
         lines.push(`- **Cycle ${idx + 1}** (${group.length} files): ${names}`);
       });
@@ -238,12 +267,12 @@ export function buildGraphMarkdown({
   );
   for (const n of sortedAll) {
     const f = n.data.file;
-    const fileCell = `\`${escapeMarkdownCell(f.relPath)}\``;
+    const fileCell = wrapCodeSpan(escapeMarkdownCell(f.relPath));
     const langCell = escapeMarkdownCell(f.language);
     const symbolsCell =
       f.symbols.length > 0
         ? f.symbols
-            .map((s) => `\`${escapeMarkdownCell(s.name)}\` (${escapeMarkdownCell(s.kind)})`)
+            .map((s) => `${wrapCodeSpan(escapeMarkdownCell(s.name))} (${escapeMarkdownCell(s.kind)})`)
             .join(', ')
         : '—';
     lines.push(
@@ -289,22 +318,24 @@ export function buildAiContextPack({
   const lines: string[] = [
     `# AI Refactoring Context Pack`,
     ``,
-    `- **Workspace:** \`${escapeMarkdownCell(workspacePath)}\``,
-    `- **Focus File:** \`${escapeMarkdownCell(focusFile.relPath)}\` (${focusFile.language})`,
+    `- **Workspace:** ${wrapCodeSpan(escapeMarkdownCell(workspacePath))}`,
+    `- **Focus File:** ${wrapCodeSpan(escapeMarkdownCell(focusFile.relPath))} (${escapeMarkdownCell(focusFile.language)})`,
     `- **Risk Metrics:** ${focusFile.usedByCount} callers · ${focusFile.importCount} imports · ${focusCycles.length} cycle group(s)`,
     ``,
     `## Direct Callers (Blast Radius)`,
-    ...(callers.length > 0 ? callers.map((c) => `- \`${escapeMarkdownCell(c)}\``) : [`- _None_`]),
+    ...(callers.length > 0 ? callers.map((c) => `- ${wrapCodeSpan(escapeMarkdownCell(c))}`) : [`- _None_`]),
     ``,
     `## Direct Dependencies`,
-    ...(imports.length > 0 ? imports.map((i) => `- \`${escapeMarkdownCell(i)}\``) : [`- _None_`]),
+    ...(imports.length > 0 ? imports.map((i) => `- ${wrapCodeSpan(escapeMarkdownCell(i))}`) : [`- _None_`]),
     ``,
     `## Cycle Warnings`,
     ...(focusCycles.length > 0
       ? focusCycles.map(
           (grp, idx) =>
             `- **Cycle ${idx + 1}:** ${grp
-              .map((id) => `\`${escapeMarkdownCell(byId.get(String(id))?.data.file.relPath ?? `#${id}`)}\``)
+              .map((id) =>
+                wrapCodeSpan(escapeMarkdownCell(byId.get(String(id))?.data.file.relPath ?? `#${id}`))
+              )
               .join(' <-> ')}`
         )
       : [`- _No circular dependencies involving this file._`]),
@@ -312,7 +343,8 @@ export function buildAiContextPack({
     `## Symbols in Focus`,
     ...(focusFile.symbols.length > 0
       ? focusFile.symbols.map(
-          (s) => `- \`${escapeMarkdownCell(s.kind)} ${escapeMarkdownCell(s.name)}\` (L${s.lineStart}-${s.lineEnd})`
+          (s) =>
+            `- ${wrapCodeSpan(`${escapeMarkdownCell(s.kind)} ${escapeMarkdownCell(s.name)}`)} (L${s.lineStart}-${s.lineEnd})`
         )
       : [`- _No symbols extracted._`]),
     ``,

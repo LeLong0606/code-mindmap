@@ -386,6 +386,32 @@ export function advanceCometParticles(
   });
 }
 
+/** Mutates comet particles in place to avoid per-frame allocations at 60 FPS. */
+export function advanceCometParticlesInPlace(
+  particles: CometParticle[],
+  dtSec: number
+): CometParticle[] {
+  const dt = Math.min(0.05, Math.max(0, Number.isFinite(dtSec) ? dtSec : 0));
+  for (let i = 0; i < particles.length; i += 1) {
+    const p = particles[i];
+    if (p.delaySec > 0) {
+      const remDelay = p.delaySec - dt;
+      if (remDelay > 0) {
+        p.delaySec = remDelay;
+        continue;
+      }
+      const leftover = -remDelay;
+      const nextT = (p.t + p.speed * leftover) % 1;
+      p.delaySec = 0;
+      p.t = nextT < 0 ? nextT + 1 : nextT;
+    } else {
+      const nextT = (p.t + p.speed * dt) % 1;
+      p.t = nextT < 0 ? nextT + 1 : nextT;
+    }
+  }
+  return particles;
+}
+
 export function appendFlowLog(
   existing: readonly FlowLogEntry[],
   entry: Omit<FlowLogEntry, 'id'>,
@@ -569,4 +595,18 @@ export function shouldFetchFlowImpact(
   focusId: number | null
 ): boolean {
   return viewMode === 'flow' && flowMode === 'impact' && focusId !== null;
+}
+
+export function shouldFetchFlowPreview(
+  viewMode: StudioViewMode,
+  flowDockOpen: boolean,
+  focusId: number | null,
+  currentPreviewFileId: number | null
+): boolean {
+  return (
+    viewMode === 'flow' &&
+    flowDockOpen &&
+    focusId !== null &&
+    currentPreviewFileId !== focusId
+  );
 }

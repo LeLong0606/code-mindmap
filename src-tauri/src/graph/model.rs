@@ -73,6 +73,7 @@ pub struct SearchHit {
     pub file_id: FileId,
     pub rel_path: String,
     pub symbol: Option<SymbolNode>,
+    #[allow(dead_code)]
     pub score: i32,
 }
 
@@ -129,7 +130,7 @@ pub struct WorkspaceHealthPayload {
     pub syntax_warning_files: Vec<HealthFileEntry>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct CodeGraph {
     #[allow(dead_code)]
     pub root: PathBuf,
@@ -139,6 +140,7 @@ pub struct CodeGraph {
     pub imports: HashMap<FileId, Vec<RefEdge>>,
     pub used_by: HashMap<FileId, Vec<RefEdge>>,
     pub cycle_files: HashSet<FileId>,
+    pub cycle_groups: Vec<Vec<FileId>>,
     pub search_index: crate::graph::search::SearchIndex,
     pub index_duration_ms: u128,
     pub from_cache: bool,
@@ -181,8 +183,9 @@ impl CodeGraph {
                 .push(edge);
         }
         self.cycle_files.clear();
-        for grp in self.find_cycle_groups() {
-            for fid in grp {
+        self.cycle_groups = self.find_cycle_groups();
+        for grp in &self.cycle_groups {
+            for &fid in grp {
                 self.cycle_files.insert(fid);
             }
         }
@@ -378,11 +381,15 @@ impl CodeGraph {
         }
 
         let mut refs = Vec::new();
-        for cid in candidate_ids {
+        for cid in candidate_ids.into_iter().take(100) {
             let Some(f) = self.files.get(cid) else {
                 continue;
             };
-            let Ok(bytes) = std::fs::read(&f.abs_path) else {
+            let Ok((bytes, _)) = crate::app_paths::read_confined_bytes_capped(
+                &self.root,
+                &f.abs_path,
+                1024 * 1024,
+            ) else {
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
@@ -407,6 +414,10 @@ impl CodeGraph {
             }
         }
         refs
+    }
+
+    pub fn cached_cycle_groups(&self) -> &[Vec<FileId>] {
+        &self.cycle_groups
     }
 
     /// Returns sorted SCC groups (each with size >= 2) representing distinct circular dependency cycles.
@@ -531,7 +542,7 @@ impl CodeGraph {
     pub fn compute_workspace_health(&self) -> WorkspaceHealthPayload {
         let total_files = self.files.len();
         let total_edges: usize = self.imports.values().map(|v| v.len()).sum();
-        let sccs = self.find_cycle_groups();
+        let sccs = &self.cycle_groups;
         let cycle_groups_count = sccs.len();
 
         let mut cycle_files = Vec::new();
@@ -668,7 +679,7 @@ fn contains_whole_word(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs_pos + 1;
+        start = abs_pos + haystack[abs_pos..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -769,7 +780,10 @@ mod tests {
         std::fs::write(&a_path, "export function formatUser() {}\n").unwrap();
         std::fs::write(&b_path, "const formatUserEx = 1;\nformatUser();\n").unwrap();
 
-        let mut g = CodeGraph::default();
+        let mut g = CodeGraph {
+            root: tmp.clone(),
+            ..Default::default()
+        };
         g.files.push(FileNode {
             id: 0,
             rel_path: "a.ts".into(),
@@ -905,7 +919,18 @@ mod tests {
         assert_eq!(clean_health.score, 100);
         assert_eq!(clean_health.cycle_groups_count, 0);
 
-        let mut dirty = clean.clone();
+        let mut dirty = CodeGraph::default();
+        for (id, rel) in [(0, "a.ts"), (1, "b.ts"), (2, "c.ts")] {
+            dirty.files.push(FileNode {
+                id,
+                rel_path: rel.into(),
+                abs_path: PathBuf::from(rel),
+                language: "typescript".into(),
+                mtime_ms: 1,
+                symbols: vec![],
+                ..Default::default()
+            });
+        }
         dirty.files[0].is_god_file = true;
         dirty.files[1].syntax_error_count = 3;
         dirty.rebuild_adjacency(vec![
@@ -917,5 +942,33 @@ mod tests {
         assert_eq!(dirty_health.cycle_groups_count, 1);
         assert_eq!(dirty_health.god_files.len(), 1);
         assert_eq!(dirty_health.syntax_warning_files.len(), 1);
+    }
+
+    #[test]
+    fn p2_contains_whole_word_handles_multibyte_utf8_without_panic() {
+        assert!(!contains_whole_word("my_đơnHàng_1", "đơnHàng"));
+        assert!(contains_whole_word("my_đơnHàng_1 + đơnHàng()", "đơnHàng"));
+        assert!(contains_whole_word("café = 1; // café_old", "café"));
+    }
+
+    #[test]
+    fn p3_cycle_groups_cached_on_rebuild_adjacency() {
+        let mut g = CodeGraph::default();
+        for id in 0..3 {
+            g.files.push(FileNode {
+                id,
+                rel_path: format!("f{id}.ts"),
+                abs_path: PathBuf::from(format!("f{id}.ts")),
+                language: "typescript".into(),
+                mtime_ms: 1,
+                symbols: vec![],
+                ..Default::default()
+            });
+        }
+        g.rebuild_adjacency(vec![
+            RefEdge { from_file: 0, to_file: 1, kind: EdgeKind::Import, symbol_hint: None },
+            RefEdge { from_file: 1, to_file: 0, kind: EdgeKind::Import, symbol_hint: None },
+        ]);
+        assert_eq!(g.cached_cycle_groups(), &vec![vec![0, 1]]);
     }
 }

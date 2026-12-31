@@ -1,8 +1,7 @@
-import { Activity, Download, KeyRound, Loader2, Radio } from 'lucide-react';
+import { Activity, Download, Loader2, Radio } from 'lucide-react';
 import type { Update } from '@tauri-apps/plugin-updater';
 import type {
   BridgeStatus,
-  LicenseStatusPayload,
   RoslynStatusPayload,
   WorkspaceHealthPayload,
   WorkspaceSummary,
@@ -11,14 +10,13 @@ import type {
 type StudioStatusBarProps = {
   workspace: WorkspaceSummary | null;
   roslynStatus: RoslynStatusPayload | null;
+  onTrustRoslyn?: () => void;
   health: WorkspaceHealthPayload | null;
   healthOpen: boolean;
   onToggleHealth: () => void;
   bridgeStatus: BridgeStatus;
   followAgent: boolean;
   onToggleFollow: () => void;
-  licenseStatus: LicenseStatusPayload | null;
-  onOpenLicense: () => void;
   pendingUpdate: Update | null;
   updating: boolean;
   onInstallUpdate: () => void;
@@ -27,14 +25,13 @@ type StudioStatusBarProps = {
 export function StudioStatusBar({
   workspace,
   roslynStatus,
+  onTrustRoslyn,
   health,
   healthOpen,
   onToggleHealth,
   bridgeStatus,
   followAgent,
   onToggleFollow,
-  licenseStatus,
-  onOpenLicense,
   pendingUpdate,
   updating,
   onInstallUpdate,
@@ -62,29 +59,42 @@ export function StudioStatusBar({
               {workspace.fileCount.toLocaleString()} files · {workspace.edgeCount.toLocaleString()} edges · {workspace.durationMs}ms
             </span>
             {roslynStatus && (
-              <span
-                className="inline-flex items-center gap-1"
-                style={{
-                  color:
-                    roslynStatus.status === 'ready'
-                      ? 'var(--status-ok)'
-                      : roslynStatus.status === 'running'
-                      ? 'var(--accent)'
-                      : 'var(--text-muted)',
-                }}
-                title={roslynStatus.message}
-              >
+              roslynStatus.status === 'untrusted' && onTrustRoslyn ? (
+                <button
+                  type="button"
+                  onClick={onTrustRoslyn}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 transition hover:bg-[var(--bg-pill-hover)]"
+                  style={{ color: 'var(--status-warn)' }}
+                  title={roslynStatus.message}
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                  Trust & Enable Roslyn
+                </button>
+              ) : (
                 <span
-                  className={`h-1.5 w-1.5 rounded-full bg-current ${
-                    roslynStatus.status === 'running' ? 'animate-pulse' : ''
-                  }`}
-                />
-                {roslynStatus.status === 'running'
-                  ? 'Roslyn analyzing…'
-                  : roslynStatus.status === 'ready'
-                  ? 'Roslyn ready'
-                  : 'Tree-sitter'}
-              </span>
+                  className="inline-flex items-center gap-1"
+                  style={{
+                    color:
+                      roslynStatus.status === 'ready'
+                        ? 'var(--status-ok)'
+                        : roslynStatus.status === 'running'
+                        ? 'var(--accent)'
+                        : 'var(--text-muted)',
+                  }}
+                  title={roslynStatus.message}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full bg-current ${
+                      roslynStatus.status === 'running' ? 'animate-pulse' : ''
+                    }`}
+                  />
+                  {roslynStatus.status === 'running'
+                    ? 'Roslyn analyzing…'
+                    : roslynStatus.status === 'ready'
+                    ? 'Roslyn ready'
+                    : 'Tree-sitter'}
+                </span>
+              )
             )}
             <button
               type="button"
@@ -141,22 +151,6 @@ export function StudioStatusBar({
           <span className="h-1.5 w-1.5 rounded-full bg-current" />
           {bridgeStatus.connected ? 'ALE: Connected' : 'ALE: Offline'}
         </span>
-
-        <button
-          type="button"
-          onClick={onOpenLicense}
-          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-medium transition hover:bg-[var(--bg-pill-hover)]"
-          style={{
-            color:
-              licenseStatus?.tier && licenseStatus.tier !== 'free'
-                ? 'var(--status-ok)'
-                : 'var(--text-secondary)',
-          }}
-          title="Manage Offline Ed25519 License"
-        >
-          <KeyRound className="h-3 w-3" />
-          <span>{licenseStatus?.tier ? licenseStatus.tier.toUpperCase() : 'FREE'}</span>
-        </button>
       </div>
     </footer>
   );

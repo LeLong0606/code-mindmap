@@ -71,21 +71,18 @@ pub fn compute_layered_layout(
 
     let scc_count = sccs.len();
     let mut scc_adj: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
-    let mut indegree = vec![0usize; scc_count];
     for e in &valid_edges {
         let su = node_to_scc[id_to_idx[&e.from]];
         let sv = node_to_scc[id_to_idx[&e.to]];
         if su != sv {
             scc_adj[su].push(sv);
-            indegree[sv] += 1;
         }
     }
     for adj in &mut scc_adj {
         adj.sort_unstable();
         adj.dedup();
     }
-    // Recompute exact deduplicated indegree
-    indegree.fill(0);
+    let mut indegree = vec![0usize; scc_count];
     for adj in &scc_adj {
         for &v in adj {
             indegree[v] += 1;
@@ -199,6 +196,19 @@ pub fn encode_binary_graph(nodes: &[LayoutNodeRect], edges: &[LayoutEdgeRecord])
     buf
 }
 
+pub fn expected_binary_len(node_count: usize, edge_count: usize) -> Result<usize, String> {
+    let nodes_bytes = node_count
+        .checked_mul(NODE_STRIDE_BYTES)
+        .ok_or_else(|| "Binary graph node_count overflow".to_string())?;
+    let edges_bytes = edge_count
+        .checked_mul(EDGE_STRIDE_BYTES)
+        .ok_or_else(|| "Binary graph edge_count overflow".to_string())?;
+    HEADER_BYTES
+        .checked_add(nodes_bytes)
+        .and_then(|v| v.checked_add(edges_bytes))
+        .ok_or_else(|| "Binary graph total byte length overflow".to_string())
+}
+
 pub fn decode_binary_graph(
     bytes: &[u8],
 ) -> Result<(Vec<LayoutNodeRect>, Vec<LayoutEdgeRecord>), String> {
@@ -210,8 +220,7 @@ pub fn decode_binary_graph(
     }
     let node_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
     let edge_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let expected =
-        HEADER_BYTES + node_count * NODE_STRIDE_BYTES + edge_count * EDGE_STRIDE_BYTES;
+    let expected = expected_binary_len(node_count, edge_count)?;
     if bytes.len() != expected {
         return Err(format!(
             "Binary graph length mismatch: expected {expected}, got {}",
@@ -310,5 +319,15 @@ mod tests {
         let (dec_nodes, dec_edges) = decode_binary_graph(&bytes).expect("decode");
         assert_eq!(dec_nodes, nodes);
         assert_eq!(dec_edges, edges);
+    }
+
+    #[test]
+    fn p2_decode_binary_graph_rejects_overflow_counts() {
+        assert!(expected_binary_len(usize::MAX, 1).is_err());
+        let mut buf = Vec::from(MAGIC);
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_binary_graph(&buf).is_err());
     }
 }

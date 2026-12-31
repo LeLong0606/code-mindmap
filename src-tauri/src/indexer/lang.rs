@@ -81,6 +81,10 @@ pub struct ParsedFile {
     pub type_refs: Vec<String>,
 }
 
+const MAX_AST_DEPTH: usize = 256;
+const MAX_USE_DEPTH: usize = 64;
+const MAX_SCAN_BYTES: usize = 512 * 1024;
+
 #[allow(dead_code)]
 pub fn parse_file_ast(lang: SupportedLang, source: &str) -> ParsedFile {
     let mut parser = Parser::new();
@@ -95,22 +99,13 @@ pub fn parse_file_ast_with_parser(
     if parser.set_language(&lang.ts_language()).is_err() {
         return ParsedFile::default();
     }
-    let slice = if source.len() > 512 * 1024 {
-        let mut end = 512 * 1024;
-        while end > 0 && !source.is_char_boundary(end) {
-            end -= 1;
-        }
-        &source[..end]
-    } else {
-        source
-    };
+    let slice = truncate_to_scan_cap(source);
     let Some(tree) = parser.parse(slice, None) else {
         return ParsedFile::default();
     };
     let mut out = ParsedFile::default();
     let deadline = Instant::now();
-    let mut visited = 0usize;
-    walk_node(tree.root_node(), slice.as_bytes(), lang, &deadline, &mut visited, &mut out);
+    let _aborted = walk_node(tree.root_node(), slice.as_bytes(), lang, &deadline, 500, &mut out);
     if tree.root_node().has_error() || slice.len() < source.len() {
         if tree.root_node().has_error() && out.syntax_error_count == 0 {
             out.syntax_error_count = 1;
@@ -118,6 +113,18 @@ pub fn parse_file_ast_with_parser(
         recover_broken_lines(source, lang, &mut out);
     }
     out
+}
+
+fn truncate_to_scan_cap(source: &str) -> &str {
+    if source.len() > MAX_SCAN_BYTES {
+        let mut end = MAX_SCAN_BYTES;
+        while end > 0 && !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        &source[..end]
+    } else {
+        source
+    }
 }
 
 fn node_text<'a>(node: Node, src: &'a [u8]) -> &'a str {
@@ -153,184 +160,201 @@ fn first_identifier(node: Node, src: &[u8]) -> Option<String> {
     None
 }
 
-fn extract_string_literals(node: Node, src: &[u8], out: &mut Vec<String>) {
-    let k = node.kind();
-    if matches!(
-        k,
-        "string_fragment" | "string_content" | "system_lib_string"
-    ) {
-        let t = node_text(node, src)
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
-        if !t.is_empty() {
-            out.push(t.to_string());
+fn extract_string_literals(root: Node, src: &[u8], out: &mut Vec<String>) {
+    let mut stack: Vec<(Node, usize)> = Vec::with_capacity(16);
+    stack.push((root, 0));
+
+    while let Some((node, depth)) = stack.pop() {
+        let k = node.kind();
+        if matches!(
+            k,
+            "string_fragment" | "string_content" | "system_lib_string"
+        ) {
+            let t = node_text(node, src)
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            continue;
         }
-        return;
-    }
-    if k == "string" || k == "string_literal" || k == "interpreted_string_literal" {
-        let raw = node_text(node, src).trim();
-        let trimmed = raw.trim_matches(|c| c == '"' || c == '\'' || c == '`');
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_string());
+        if k == "string" || k == "string_literal" || k == "interpreted_string_literal" {
+            let raw = node_text(node, src).trim();
+            let trimmed = raw.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            continue;
         }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        extract_string_literals(child, src, out);
+        if depth >= MAX_AST_DEPTH {
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, depth + 1));
+        }
     }
 }
 
 fn walk_node(
-    node: Node,
+    root: Node,
     src: &[u8],
     lang: SupportedLang,
     started: &Instant,
-    visited: &mut usize,
+    timeout_ms: u128,
     out: &mut ParsedFile,
-) {
-    *visited += 1;
-    if *visited % 4096 == 0 && started.elapsed().as_millis() > 500 {
-        return;
-    }
+) -> bool {
+    let mut stack: Vec<(Node, usize)> = Vec::with_capacity(64);
+    stack.push((root, 0));
+    let mut visited = 0usize;
+    let mut aborted = false;
 
-    let kind = node.kind();
-    if kind == "ERROR" || node.is_missing() {
-        out.syntax_error_count += 1;
-    }
+    while let Some((node, depth)) = stack.pop() {
+        visited += 1;
+        if visited % 4096 == 0 && started.elapsed().as_millis() > timeout_ms {
+            aborted = true;
+            break;
+        }
 
-    let line_start = node.start_position().row + 1;
-    let line_end = node.end_position().row + 1;
+        let kind = node.kind();
+        if kind == "ERROR" || node.is_missing() {
+            out.syntax_error_count += 1;
+        }
 
-    if matches!(kind, "namespace_declaration" | "file_scoped_namespace_declaration") {
-        if let Some(ns_node) = node.child_by_field_name("name") {
-            let ns = node_text(ns_node, src).trim();
-            if !ns.is_empty() && !out.namespaces.iter().any(|x| x == ns) {
-                out.namespaces.push(ns.to_string());
+        let line_start = node.start_position().row + 1;
+        let line_end = node.end_position().row + 1;
+
+        if matches!(kind, "namespace_declaration" | "file_scoped_namespace_declaration") {
+            if let Some(ns_node) = node.child_by_field_name("name") {
+                let ns = node_text(ns_node, src).trim();
+                if !ns.is_empty() && !out.namespaces.iter().any(|x| x == ns) {
+                    out.namespaces.push(ns.to_string());
+                }
             }
         }
-    }
 
-    if lang == SupportedLang::CSharp {
-        if kind == "object_creation_expression" {
-            if let Some(t) = node.child_by_field_name("type") {
-                push_type_ref(node_text(t, src), &mut out.type_refs);
-            }
-        } else if kind == "variable_declaration" {
-            if let Some(t) = node.child_by_field_name("type") {
-                push_type_ref(node_text(t, src), &mut out.type_refs);
-            }
-        } else if matches!(kind, "field_declaration" | "parameter" | "base_list") {
-            let mut c = node.walk();
-            for ch in node.children(&mut c) {
-                if matches!(ch.kind(), "identifier" | "type_identifier" | "qualified_name" | "generic_name") {
-                    push_type_ref(node_text(ch, src), &mut out.type_refs);
-                } else if ch.kind() == "variable_declaration" {
-                    if let Some(t) = ch.child_by_field_name("type") {
-                        push_type_ref(node_text(t, src), &mut out.type_refs);
+        if lang == SupportedLang::CSharp {
+            if kind == "object_creation_expression" {
+                if let Some(t) = node.child_by_field_name("type") {
+                    push_type_ref(node_text(t, src), &mut out.type_refs);
+                }
+            } else if kind == "variable_declaration" {
+                if let Some(t) = node.child_by_field_name("type") {
+                    push_type_ref(node_text(t, src), &mut out.type_refs);
+                }
+            } else if matches!(kind, "field_declaration" | "parameter" | "base_list") {
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    if matches!(ch.kind(), "identifier" | "type_identifier" | "qualified_name" | "generic_name") {
+                        push_type_ref(node_text(ch, src), &mut out.type_refs);
+                    } else if ch.kind() == "variable_declaration" {
+                        if let Some(t) = ch.child_by_field_name("type") {
+                            push_type_ref(node_text(t, src), &mut out.type_refs);
+                        }
                     }
                 }
             }
         }
-    }
 
-    // 1. Symbol definitions
-    let sym_kind = match kind {
-        "class_declaration" | "class_definition" | "class_specifier" => Some(SymbolKind::Class),
-        "struct_item" | "struct_declaration" | "struct_specifier" => Some(SymbolKind::Struct),
-        "interface_declaration" | "trait_item" => Some(SymbolKind::Interface),
-        "enum_item" | "enum_declaration" | "enum_specifier" => Some(SymbolKind::Enum),
-        "function_declaration"
-        | "function_definition"
-        | "function_item"
-        | "arrow_function" => Some(SymbolKind::Function),
-        "method_declaration" | "method_definition" => Some(SymbolKind::Method),
-        "mod_item" => Some(SymbolKind::Module),
-        _ => None,
-    };
+        // 1. Symbol definitions
+        let sym_kind = match kind {
+            "class_declaration" | "class_definition" | "class_specifier" => Some(SymbolKind::Class),
+            "struct_item" | "struct_declaration" | "struct_specifier" => Some(SymbolKind::Struct),
+            "interface_declaration" | "trait_item" => Some(SymbolKind::Interface),
+            "enum_item" | "enum_declaration" | "enum_specifier" => Some(SymbolKind::Enum),
+            "function_declaration"
+            | "function_definition"
+            | "function_item"
+            | "arrow_function" => Some(SymbolKind::Function),
+            "method_declaration" | "method_definition" => Some(SymbolKind::Method),
+            "mod_item" => Some(SymbolKind::Module),
+            _ => None,
+        };
 
-    if let Some(sk) = sym_kind {
-        if let Some(name) = first_identifier(node, src) {
-            if kind == "mod_item" {
-                out.raw_imports.push(name.clone());
-            }
-            if out.symbols.len() < 128 {
-                out.symbols.push(SymbolNode {
-                    name,
-                    kind: sk,
-                    line_start,
-                    line_end,
-                });
-            }
-        } else if kind == "impl_item" {
+        if let Some(sk) = sym_kind {
             if let Some(name) = first_identifier(node, src) {
-                out.symbols.push(SymbolNode {
-                    name,
-                    kind: SymbolKind::Struct,
-                    line_start,
-                    line_end,
-                });
-            }
-        }
-    }
-
-    // 2. Import / dependency statements
-    match kind {
-        "import_statement"
-        | "import_declaration"
-        | "preproc_include"
-        | "import_spec" => {
-            extract_string_literals(node, src, &mut out.raw_imports);
-            if matches!(lang, SupportedLang::Java | SupportedLang::Python) {
-                let txt = node_text(node, src);
-                if let Some(cleaned) = clean_dotted_import(txt) {
-                    out.raw_imports.push(cleaned);
+                if kind == "mod_item" {
+                    out.raw_imports.push(name.clone());
+                }
+                if out.symbols.len() < 128 {
+                    out.symbols.push(SymbolNode {
+                        name,
+                        kind: sk,
+                        line_start,
+                        line_end,
+                    });
                 }
             }
-            return;
         }
-        "export_statement" => {
-            if node_text(node, src).contains(" from ") {
+
+        // 2. Import / dependency statements
+        let skip_children = match kind {
+            "import_statement"
+            | "import_declaration"
+            | "preproc_include"
+            | "import_spec" => {
                 extract_string_literals(node, src, &mut out.raw_imports);
+                if matches!(lang, SupportedLang::Java | SupportedLang::Python) {
+                    let txt = node_text(node, src);
+                    if let Some(cleaned) = clean_dotted_import(txt) {
+                        out.raw_imports.push(cleaned);
+                    }
+                }
+                true
             }
-            // Fall through to walk exported class/function/interface declarations!
-        }
-        "import_from_statement" => {
-            let txt = node_text(node, src);
-            if let Some(cleaned) = clean_python_from_import(txt) {
-                out.raw_imports.push(cleaned);
+            "export_statement" => {
+                if let Some(source_node) = node.child_by_field_name("source") {
+                    extract_string_literals(source_node, src, &mut out.raw_imports);
+                }
+                // Fall through to walk exported class/function/interface declarations!
+                false
             }
-            return;
-        }
-        "use_declaration" => {
-            let txt = node_text(node, src);
-            expand_rust_use(txt, &mut out.raw_imports);
-            return;
-        }
-        "using_directive" | "namespace_use_declaration" => {
-            let txt = node_text(node, src)
-                .trim_start_matches("using ")
-                .trim_start_matches("use ")
-                .trim_end_matches(';')
-                .trim();
-            if !txt.is_empty() {
-                out.raw_imports.push(txt.to_string());
+            "import_from_statement" => {
+                let txt = node_text(node, src);
+                if let Some(cleaned) = clean_python_from_import(txt) {
+                    out.raw_imports.push(cleaned);
+                }
+                true
             }
-            return;
-        }
-        "call_expression" if matches!(lang, SupportedLang::JavaScript | SupportedLang::TypeScript | SupportedLang::Tsx) => {
-            let txt = node_text(node, src);
-            if txt.starts_with("require(") || txt.starts_with("import(") {
-                extract_string_literals(node, src, &mut out.raw_imports);
+            "use_declaration" => {
+                let txt = node_text(node, src);
+                expand_rust_use(txt, &mut out.raw_imports);
+                true
             }
+            "using_directive" | "namespace_use_declaration" => {
+                let txt = node_text(node, src)
+                    .trim_start_matches("using ")
+                    .trim_start_matches("use ")
+                    .trim_end_matches(';')
+                    .trim();
+                if !txt.is_empty() {
+                    out.raw_imports.push(txt.to_string());
+                }
+                true
+            }
+            "call_expression" if matches!(lang, SupportedLang::JavaScript | SupportedLang::TypeScript | SupportedLang::Tsx) => {
+                let txt = node_text(node, src);
+                if txt.starts_with("require(") || txt.starts_with("import(") {
+                    extract_string_literals(node, src, &mut out.raw_imports);
+                }
+                false
+            }
+            _ => false,
+        };
+
+        if skip_children || depth >= MAX_AST_DEPTH {
+            continue;
         }
-        _ => {}
+
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, depth + 1));
+        }
     }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_node(child, src, lang, started, visited, out);
-    }
+    aborted
 }
 
 fn push_type_ref(raw: &str, out: &mut Vec<String>) {
@@ -359,57 +383,61 @@ fn push_type_ref(raw: &str, out: &mut Vec<String>) {
 }
 
 fn recover_broken_lines(source: &str, lang: SupportedLang, out: &mut ParsedFile) {
-    let seen_syms: HashSet<String> = out.symbols.iter().map(|s| s.name.clone()).collect();
-    let mut extra_syms = seen_syms;
-    for (idx, line) in source.lines().enumerate() {
+    if lang != SupportedLang::CSharp {
+        return;
+    }
+    let slice = truncate_to_scan_cap(source);
+    let mut extra_syms: HashSet<String> = out.symbols.iter().map(|s| s.name.clone()).collect();
+    let mut seen_imports: HashSet<String> = out.raw_imports.iter().cloned().collect();
+    let mut seen_namespaces: HashSet<String> = out.namespaces.iter().cloned().collect();
+
+    for (idx, line) in slice.lines().enumerate() {
         let trimmed = line.trim();
-        if lang == SupportedLang::CSharp {
-            if let Some(rest) = trimmed.strip_prefix("using ") {
-                if let Some(ns) = rest.split(';').next() {
-                    let ns_clean = ns.trim();
-                    if !ns_clean.is_empty()
-                        && !ns_clean.contains('(')
-                        && !out.raw_imports.iter().any(|x| x == ns_clean)
-                    {
-                        out.raw_imports.push(ns_clean.to_string());
-                    }
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("namespace ") {
-                let ns = rest
-                    .split(|c: char| c == '{' || c == ';' || c.is_whitespace())
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !ns.is_empty() && !out.namespaces.iter().any(|x| x == ns) {
-                    out.namespaces.push(ns.to_string());
+        if let Some(rest) = trimmed.strip_prefix("using ") {
+            if let Some(ns) = rest.split(';').next() {
+                let ns_clean = ns.trim();
+                if !ns_clean.is_empty()
+                    && !ns_clean.contains('(')
+                    && seen_imports.insert(ns_clean.to_string())
+                {
+                    out.raw_imports.push(ns_clean.to_string());
                 }
             }
-            for kw in ["class ", "interface ", "struct ", "enum "] {
-                if let Some(pos) = trimmed.find(kw) {
-                    let before_ok = pos == 0 || trimmed.as_bytes()[pos - 1].is_ascii_whitespace();
-                    if before_ok {
-                        let after = &trimmed[pos + kw.len()..];
-                        let name = after
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                            .next()
-                            .unwrap_or("");
-                        if !name.is_empty()
-                            && out.symbols.len() < 128
-                            && extra_syms.insert(name.to_string())
-                        {
-                            let sk = match kw {
-                                "interface " => SymbolKind::Interface,
-                                "struct " => SymbolKind::Struct,
-                                "enum " => SymbolKind::Enum,
-                                _ => SymbolKind::Class,
-                            };
-                            out.symbols.push(SymbolNode {
-                                name: name.to_string(),
-                                kind: sk,
-                                line_start: idx + 1,
-                                line_end: idx + 1,
-                            });
-                        }
+        } else if let Some(rest) = trimmed.strip_prefix("namespace ") {
+            let ns = rest
+                .split(|c: char| c == '{' || c == ';' || c.is_whitespace())
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !ns.is_empty() && seen_namespaces.insert(ns.to_string()) {
+                out.namespaces.push(ns.to_string());
+            }
+        }
+        for kw in ["class ", "interface ", "struct ", "enum "] {
+            if let Some(pos) = trimmed.find(kw) {
+                let before_ok = pos == 0 || trimmed.as_bytes()[pos - 1].is_ascii_whitespace();
+                if before_ok {
+                    let after = &trimmed[pos + kw.len()..];
+                    let name = after
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("");
+                    if !name.is_empty()
+                        && out.symbols.len() < 128
+                        && extra_syms.insert(name.to_string())
+                    {
+                        let sk = match kw {
+                            "interface " => SymbolKind::Interface,
+                            "struct " => SymbolKind::Struct,
+                            "enum " => SymbolKind::Enum,
+                            _ => SymbolKind::Class,
+                        };
+                        out.symbols.push(SymbolNode {
+                            name: name.to_string(),
+                            kind: sk,
+                            line_start: idx + 1,
+                            line_end: idx + 1,
+                        });
                     }
                 }
             }
@@ -417,15 +445,22 @@ fn recover_broken_lines(source: &str, lang: SupportedLang, out: &mut ParsedFile)
     }
 }
 
-pub fn parse_csharp_designer_refs(source: &str) -> Vec<String> {
-    let parsed = parse_file_ast(SupportedLang::CSharp, source);
+pub fn parse_csharp_designer_refs_with_parser(parser: &mut Parser, source: &str) -> Vec<String> {
+    let parsed = parse_file_ast_with_parser(parser, SupportedLang::CSharp, source);
+    let mut seen: HashSet<String> = parsed.type_refs.iter().cloned().collect();
     let mut refs = parsed.type_refs;
     for imp in parsed.raw_imports {
-        if !refs.contains(&imp) {
+        if seen.insert(imp.clone()) {
             refs.push(imp);
         }
     }
     refs
+}
+
+#[allow(dead_code)]
+pub fn parse_csharp_designer_refs(source: &str) -> Vec<String> {
+    let mut parser = Parser::new();
+    parse_csharp_designer_refs_with_parser(&mut parser, source)
 }
 
 /// Resolves C# dependencies via Namespace + Type-name semantic heuristic when Roslyn is unavailable.
@@ -435,8 +470,8 @@ pub fn resolve_csharp_namespace_heuristic(
     file_raw_imports: &[Vec<String>],
     file_type_refs: &[Vec<String>],
 ) -> Vec<(FileId, FileId, String)> {
-    let mut ns_and_type_to_file: HashMap<(String, String), FileId> = HashMap::new();
-    let mut type_only_to_files: HashMap<String, Vec<FileId>> = HashMap::new();
+    let mut ns_and_type_to_file: HashMap<(&str, &str), FileId> = HashMap::new();
+    let mut type_only_to_files: HashMap<&str, Vec<FileId>> = HashMap::new();
 
     for (fid, f) in files.iter().enumerate() {
         if f.language != "csharp" {
@@ -449,12 +484,12 @@ pub fn resolve_csharp_namespace_heuristic(
                 SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct | SymbolKind::Enum
             ) {
                 type_only_to_files
-                    .entry(sym.name.clone())
+                    .entry(sym.name.as_str())
                     .or_default()
                     .push(fid);
                 for ns in nss {
                     ns_and_type_to_file
-                        .entry((ns.clone(), sym.name.clone()))
+                        .entry((ns.as_str(), sym.name.as_str()))
                         .or_insert(fid);
                 }
             }
@@ -475,8 +510,8 @@ pub fn resolve_csharp_namespace_heuristic(
 
         for tref in &file_type_refs[from_id] {
             let mut matched: Option<FileId> = None;
-            for ns in &active_nss {
-                if let Some(&tid) = ns_and_type_to_file.get(&(ns.to_string(), tref.clone())) {
+            for &ns in &active_nss {
+                if let Some(&tid) = ns_and_type_to_file.get(&(ns, tref.as_str())) {
                     if tid != from_id {
                         matched = Some(tid);
                         break;
@@ -484,7 +519,7 @@ pub fn resolve_csharp_namespace_heuristic(
                 }
             }
             if matched.is_none() {
-                if let Some(cands) = type_only_to_files.get(tref) {
+                if let Some(cands) = type_only_to_files.get(tref.as_str()) {
                     if cands.len() == 1 && cands[0] != from_id {
                         matched = Some(cands[0]);
                     }
@@ -544,10 +579,13 @@ fn expand_rust_use(stmt: &str, out: &mut Vec<String>) {
     if s.is_empty() {
         return;
     }
-    expand_rust_use_expr("", s, out);
+    expand_rust_use_expr("", s, 0, out);
 }
 
-fn expand_rust_use_expr(prefix: &str, expr: &str, out: &mut Vec<String>) {
+fn expand_rust_use_expr(prefix: &str, expr: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > MAX_USE_DEPTH {
+        return;
+    }
     let expr = expr.trim();
     if expr.is_empty() {
         return;
@@ -564,7 +602,7 @@ fn expand_rust_use_expr(prefix: &str, expr: &str, out: &mut Vec<String>) {
                 (false, false) => format!("{prefix}::{head}"),
             };
             for part in split_top_level_commas(inner) {
-                expand_rust_use_expr(&next_prefix, part, out);
+                expand_rust_use_expr(&next_prefix, part, depth + 1, out);
             }
             return;
         }
@@ -667,5 +705,130 @@ namespace Soft.Process {
             &[p_repo.type_refs, p_svc.type_refs],
         );
         assert_eq!(edges, vec![(1, 0, "OrderRepo".to_string())]);
+    }
+
+    #[test]
+    fn p6_export_class_with_from_string_does_not_extract_body_literals() {
+        let ts = r#"
+export { Helper } from "./helper";
+export class Repo {
+    query() {
+        return "select * from users";
+    }
+}
+"#;
+        let parsed = parse_file_ast(SupportedLang::TypeScript, ts);
+        assert!(
+            parsed.raw_imports.iter().any(|r| r == "./helper"),
+            "re-export from source should still be extracted: {:?}",
+            parsed.raw_imports
+        );
+        assert!(
+            !parsed.raw_imports.iter().any(|r| r.contains("select * from users")),
+            "body string literal must not be extracted as import: {:?}",
+            parsed.raw_imports
+        );
+    }
+
+    #[test]
+    fn p6_walk_node_aborts_entire_tree_on_timeout_and_depth_cap() {
+        let mut deep = String::new();
+        for _ in 0..300 {
+            deep.push_str("{\n");
+        }
+        deep.push_str("function tooDeepFn() {}\n");
+        for _ in 0..300 {
+            deep.push_str("}\n");
+        }
+        let parsed = parse_file_ast(SupportedLang::JavaScript, &deep);
+        assert!(
+            !parsed.symbols.iter().any(|s| s.name == "tooDeepFn"),
+            "symbols deeper than MAX_AST_DEPTH (256) should not be visited"
+        );
+
+        let mut wide = String::new();
+        for i in 0..4200 {
+            wide.push_str(&format!("let v_{i} = {i};\n"));
+        }
+        wide.push_str("function shouldNotBeVisitedAfterAbort() {}\n");
+        let mut parser = Parser::new();
+        parser
+            .set_language(&SupportedLang::JavaScript.ts_language())
+            .unwrap();
+        let tree = parser.parse(&wide, None).unwrap();
+        let mut out = ParsedFile::default();
+        let expired = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let aborted = walk_node(
+            tree.root_node(),
+            wide.as_bytes(),
+            SupportedLang::JavaScript,
+            &expired,
+            0,
+            &mut out,
+        );
+        assert!(aborted, "walk_node must abort when timeout is exceeded");
+        assert!(
+            !out.symbols
+                .iter()
+                .any(|s| s.name == "shouldNotBeVisitedAfterAbort"),
+            "aborted traversal must stop immediately across sibling subtrees"
+        );
+    }
+
+    #[test]
+    fn p6_expand_rust_use_depth_cap_prevents_stack_overflow() {
+        let mut stmt = String::from("use root");
+        for i in 0..500 {
+            stmt.push_str(&format!("::{{m{i}"));
+        }
+        stmt.push_str("::LeafItem");
+        for _ in 0..500 {
+            stmt.push('}');
+        }
+        stmt.push(';');
+        let mut out = Vec::new();
+        expand_rust_use(&stmt, &mut out);
+        assert!(
+            !out.iter().any(|item| item.contains("LeafItem")),
+            "expand_rust_use_expr must stop before depth 500 (cap <= 64)"
+        );
+    }
+
+    #[test]
+    fn p6_recover_broken_lines_skips_non_csharp_early() {
+        let mut big_cs = String::from("public class InBounds {}\n");
+        while big_cs.len() < 520 * 1024 {
+            big_cs.push_str("// padding line for 512kb cap test\n");
+        }
+        big_cs.push_str("public class Beyond512Kb {}\n");
+        let mut cs_out = ParsedFile::default();
+        recover_broken_lines(&big_cs, SupportedLang::CSharp, &mut cs_out);
+        assert!(cs_out.symbols.iter().any(|s| s.name == "InBounds"));
+        assert!(
+            !cs_out.symbols.iter().any(|s| s.name == "Beyond512Kb"),
+            "recover_broken_lines must cap scan at 512 KB"
+        );
+
+        let mut js_out = ParsedFile::default();
+        recover_broken_lines("using FakeNs;\nclass NotCSharp {}\n", SupportedLang::JavaScript, &mut js_out);
+        assert!(js_out.symbols.is_empty());
+        assert!(js_out.raw_imports.is_empty());
+    }
+
+    #[test]
+    fn p6_impl_item_extracts_methods_without_dead_branch() {
+        let rs = r#"
+struct Foo;
+impl Foo {
+    fn bar(&self) {}
+    pub fn baz() {}
+}
+"#;
+        let parsed = parse_file_ast(SupportedLang::Rust, rs);
+        assert!(parsed.symbols.iter().any(|s| s.name == "Foo" && s.kind == SymbolKind::Struct));
+        assert!(parsed.symbols.iter().any(|s| s.name == "bar" && s.kind == SymbolKind::Function));
+        assert!(parsed.symbols.iter().any(|s| s.name == "baz" && s.kind == SymbolKind::Function));
     }
 }

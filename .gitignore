@@ -24,9 +24,11 @@ tools/**/obj/
 Thumbs.db
 *.log
 
-# Local private working plans, reports, journals & commercial scratch notes
+# Local private working plans, reports, journals & release scratch outputs
 plans/261227-*/
 plans/261228-*/
+plans/261231-*/
 plans/journals/
 plans/reports/
 docs/commercial-launch-checklist.md
+release-artifacts/

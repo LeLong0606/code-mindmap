@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -12,33 +13,119 @@ use crate::graph::CodeGraph;
 use crate::indexer::lang::detect_language;
 use crate::indexer::{is_generated_file, is_skipped_dir};
 
+const MAX_PENDING_PATHS: usize = 500;
+const WATCHER_DEBOUNCE: Duration = Duration::from_millis(250);
+const WATCHER_MAX_WAIT: Duration = Duration::from_millis(1500);
+
 pub struct WorkspaceWatcher {
     _watcher: RecommendedWatcher,
 }
 
+struct WatcherIgnoreFilter {
+    gitignore: Gitignore,
+}
+
+impl WatcherIgnoreFilter {
+    fn load(root: &Path) -> Self {
+        let mut builder = GitignoreBuilder::new(root);
+        for name in [".gitignore", ".mindmapignore"] {
+            let p = root.join(name);
+            if p.is_file() {
+                let _ = builder.add(&p);
+            }
+        }
+        let gitignore = builder.build().unwrap_or_else(|_| Gitignore::empty());
+        Self { gitignore }
+    }
+
+    fn is_ignored(&self, abs: &Path) -> bool {
+        self.gitignore
+            .matched_path_or_any_parents(abs, abs.is_dir())
+            .is_ignore()
+    }
+}
+
 struct PendingEvents {
     events: Vec<LiveFileEvent>,
+    first_seen: Instant,
     last_seen: Instant,
 }
 
 fn queue_event(pending: &mut HashMap<String, PendingEvents>, event: LiveFileEvent, now: Instant) {
     let path = event.rel_path.clone();
-    let pending = pending.entry(path).or_insert_with(|| PendingEvents {
-        events: Vec::new(),
-        last_seen: now,
-    });
-    pending.events.push(event);
-    pending.last_seen = now;
+    if let Some(entry) = pending.get_mut(&path) {
+        if let Some(last) = entry.events.last_mut() {
+            if last.action == event.action {
+                last.ts = event.ts;
+                entry.last_seen = now;
+                return;
+            }
+        }
+        if entry.events.len() < 4 {
+            entry.events.push(event);
+        } else if let Some(last) = entry.events.last_mut() {
+            *last = event;
+        }
+        entry.last_seen = now;
+        return;
+    }
+
+    if pending.contains_key(".") {
+        if let Some(collapsed) = pending.get_mut(".") {
+            collapsed.last_seen = now;
+            if let Some(last) = collapsed.events.last_mut() {
+                last.ts = event.ts;
+            }
+        }
+        return;
+    }
+
+    if pending.len() >= MAX_PENDING_PATHS {
+        let first_seen = pending
+            .values()
+            .map(|p| p.first_seen)
+            .min()
+            .unwrap_or(now);
+        pending.clear();
+        pending.insert(
+            ".".to_string(),
+            PendingEvents {
+                events: vec![LiveFileEvent {
+                    rel_path: ".".to_string(),
+                    action: "create".to_string(),
+                    agent_id: None,
+                    provider: Some("FS".to_string()),
+                    ts: event.ts,
+                }],
+                first_seen,
+                last_seen: now,
+            },
+        );
+        return;
+    }
+
+    pending.insert(
+        path,
+        PendingEvents {
+            events: vec![event],
+            first_seen: now,
+            last_seen: now,
+        },
+    );
 }
 
 fn take_expired_events(
     pending: &mut HashMap<String, PendingEvents>,
     now: Instant,
     debounce: Duration,
+    max_wait: Duration,
 ) -> Vec<LiveFileEvent> {
     let expired = pending
         .iter()
-        .filter(|(_, events)| now.duration_since(events.last_seen) >= debounce)
+        .filter(|(_, events)| {
+            now.duration_since(events.last_seen) >= debounce
+                || now.duration_since(events.first_seen) >= max_wait
+        })
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
     expired
@@ -71,7 +158,7 @@ fn rel_path_from_root(root: &Path, abs: &Path) -> Option<String> {
     }
 }
 
-fn should_ignore_path(root: &Path, abs: &Path) -> bool {
+fn should_ignore_path(root: &Path, abs: &Path, filter: &WatcherIgnoreFilter) -> bool {
     if is_generated_file(abs) {
         return true;
     }
@@ -85,7 +172,7 @@ fn should_ignore_path(root: &Path, abs: &Path) -> bool {
             }
         }
     }
-    false
+    filter.is_ignored(abs)
 }
 
 fn map_event_action(kind: &EventKind) -> Option<&'static str> {
@@ -110,12 +197,18 @@ where
         .map_err(|e| format!("Failed to watch {}: {e}", root.display()))?;
 
     thread::spawn(move || {
-        let debounce = Duration::from_millis(250);
+        let debounce = WATCHER_DEBOUNCE;
+        let max_wait = WATCHER_MAX_WAIT;
+        let ignore_filter = WatcherIgnoreFilter::load(&root);
         let mut pending = HashMap::<String, PendingEvents>::new();
         loop {
             let wait = pending
                 .values()
-                .map(|event| debounce.saturating_sub(event.last_seen.elapsed()))
+                .map(|event| {
+                    debounce
+                        .saturating_sub(event.last_seen.elapsed())
+                        .min(max_wait.saturating_sub(event.first_seen.elapsed()))
+                })
                 .min();
             let received = match wait {
                 Some(wait) => rx.recv_timeout(wait),
@@ -131,7 +224,7 @@ where
                     };
                     let now = Instant::now();
                     for path in ev.paths {
-                        if should_ignore_path(&root, &path) {
+                        if should_ignore_path(&root, &path, &ignore_filter) {
                             continue;
                         }
                         let Some(rel_path) = rel_path_from_root(&root, &path) else {
@@ -153,10 +246,14 @@ where
                             now,
                         );
                     }
+                    let ready = take_expired_events(&mut pending, now, debounce, max_wait);
+                    if !ready.is_empty() {
+                        on_events(ready);
+                    }
                 }
                 Ok(Err(_)) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let events = take_expired_events(&mut pending, Instant::now(), debounce);
+                    let events = take_expired_events(&mut pending, Instant::now(), debounce, max_wait);
                     if !events.is_empty() {
                         on_events(events);
                     }
@@ -209,6 +306,7 @@ mod tests {
     fn debounce_preserves_the_action_sequence_for_a_path() {
         let start = Instant::now();
         let debounce = Duration::from_millis(250);
+        let max_wait = Duration::from_millis(1500);
         let event = |action: &str| LiveFileEvent {
             rel_path: "src/main.rs".into(),
             action: action.into(),
@@ -225,12 +323,85 @@ mod tests {
         );
 
         assert!(
-            take_expired_events(&mut pending, start + Duration::from_millis(300), debounce)
+            take_expired_events(&mut pending, start + Duration::from_millis(300), debounce, max_wait)
                 .is_empty()
         );
-        let ready = take_expired_events(&mut pending, start + Duration::from_millis(351), debounce);
+        let ready = take_expired_events(
+            &mut pending,
+            start + Duration::from_millis(351),
+            debounce,
+            max_wait,
+        );
         assert_eq!(ready.len(), 2);
         assert_eq!(ready[0].action, "edit");
         assert_eq!(ready[1].action, "delete");
+    }
+
+    #[test]
+    fn p6_watcher_respects_gitignore_and_mindmapignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::create_dir_all(root.join("scratch")).unwrap();
+        std::fs::write(root.join(".gitignore"), "generated/\n*.ignored.ts\n").unwrap();
+        std::fs::write(root.join(".mindmapignore"), "scratch/\n").unwrap();
+
+        let filter = WatcherIgnoreFilter::load(root);
+        assert!(should_ignore_path(root, &root.join("generated/foo.ts"), &filter));
+        assert!(should_ignore_path(root, &root.join("src/test.ignored.ts"), &filter));
+        assert!(should_ignore_path(root, &root.join("scratch/notes.ts"), &filter));
+        assert!(!should_ignore_path(root, &root.join("src/app.ts"), &filter));
+    }
+
+    #[test]
+    fn p6_watcher_max_wait_prevents_debounce_starvation_and_caps_queue() {
+        let start = Instant::now();
+        let debounce = Duration::from_millis(250);
+        let max_wait = Duration::from_millis(1500);
+        let mut pending = HashMap::new();
+
+        // Continuous edits every 50ms for 1600ms would starve pure last_seen debounce
+        let mut flushed = Vec::new();
+        for step in 0..33 {
+            let now = start + Duration::from_millis(step * 50);
+            queue_event(
+                &mut pending,
+                LiveFileEvent {
+                    rel_path: "src/hot.ts".into(),
+                    action: "edit".into(),
+                    agent_id: None,
+                    provider: Some("FS".into()),
+                    ts: step as i64,
+                },
+                now,
+            );
+            flushed.extend(take_expired_events(&mut pending, now, debounce, max_wait));
+        }
+        assert!(
+            !flushed.is_empty(),
+            "max_wait must flush continuously edited paths without starvation"
+        );
+
+        // Oversized queue cap (MAX_PENDING = 500)
+        let mut big_pending = HashMap::new();
+        for i in 0..600 {
+            queue_event(
+                &mut big_pending,
+                LiveFileEvent {
+                    rel_path: format!("src/f{i}.ts"),
+                    action: "edit".into(),
+                    agent_id: None,
+                    provider: Some("FS".into()),
+                    ts: i as i64,
+                },
+                start,
+            );
+        }
+        assert!(
+            big_pending.len() <= 500,
+            "pending map must be capped at <= 500, got {}",
+            big_pending.len()
+        );
     }
 }

@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { dsmHitTestCell } from '../utils/binaryGraphDecoder.ts';
+import {
+  computeDsmViewportWindow,
+  filterVisibleDsmCells,
+} from '../utils/dsmViewport.ts';
 import type { DsmCellPayload, DsmMatrixPayload } from '../types.ts';
 
 type DsmMatrixViewProps = {
@@ -12,7 +16,6 @@ type DsmMatrixViewProps = {
 };
 
 const LABEL_MARGIN = 156;
-const MAX_CANVAS_BACKING_PX = 16384;
 
 export function DsmMatrixView({
   workspaceKey,
@@ -21,8 +24,17 @@ export function DsmMatrixView({
   depth = 1,
   onSelectClusterPair,
 }: DsmMatrixViewProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [matrix, setMatrix] = useState<DsmMatrixPayload | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 900,
+    height: 700,
+  });
+  const [scrollPos, setScrollPos] = useState<{ left: number; top: number }>({
+    left: 0,
+    top: 0,
+  });
   const [hovered, setHovered] = useState<{
     row: number;
     col: number;
@@ -43,6 +55,32 @@ export function DsmMatrixView({
     };
   }, [depth, refreshToken, workspaceKey]);
 
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const w = Math.max(1, Math.floor(el.clientWidth));
+      const h = Math.max(1, Math.floor(el.clientHeight));
+      setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+    };
+
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollLeft = 0;
+      el.scrollTop = 0;
+    }
+    setScrollPos({ left: 0, top: 0 });
+    setHovered(null);
+  }, [workspaceKey, depth]);
+
   const cellLookup = useMemo(() => {
     const map = new Map<string, DsmCellPayload>();
     if (matrix) {
@@ -55,36 +93,68 @@ export function DsmMatrixView({
 
   const dim = matrix?.labels.length ?? 0;
   const cellSize = dim > 40 ? 18 : dim > 20 ? 22 : 28;
-  const canvasSize = LABEL_MARGIN + Math.max(1, dim) * cellSize + 24;
 
-  // Draw static matrix only when data, dimensions, or theme changes (zero redraw on hover)
+  const viewportWin = useMemo(
+    () =>
+      computeDsmViewportWindow({
+        dimension: dim,
+        cellSize,
+        labelMargin: LABEL_MARGIN,
+        scrollLeft: scrollPos.left,
+        scrollTop: scrollPos.top,
+        viewportWidth: viewportSize.width,
+        viewportHeight: viewportSize.height,
+        devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      }),
+    [cellSize, dim, scrollPos.left, scrollPos.top, viewportSize.height, viewportSize.width]
+  );
+
+  // Draw only the visible viewport slice when data, dimensions, theme, or scroll window changes
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !matrix) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const rawDpr = window.devicePixelRatio || 1;
-    const dpr = Math.min(rawDpr, MAX_CANVAS_BACKING_PX / Math.max(1, canvasSize));
-    canvas.width = Math.floor(canvasSize * dpr);
-    canvas.height = Math.floor(canvasSize * dpr);
-    canvas.style.width = `${canvasSize}px`;
-    canvas.style.height = `${canvasSize}px`;
+    const {
+      canvasWidth,
+      canvasHeight,
+      backingWidth,
+      backingHeight,
+      dpr,
+      offsetX,
+      offsetY,
+      r0,
+      r1,
+      c0,
+      c1,
+    } = viewportWin;
+
+    if (canvas.width !== backingWidth) canvas.width = backingWidth;
+    if (canvas.height !== backingHeight) canvas.height = backingHeight;
+    canvas.style.width = `${canvasWidth}px`;
+    canvas.style.height = `${canvasHeight}px`;
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isDark = themeMode === 'dark';
     ctx.fillStyle = isDark ? '#141413' : '#FAF8F5';
-    ctx.fillRect(0, 0, canvasSize, canvasSize);
+    ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+    ctx.save();
+    ctx.translate(-offsetX, -offsetY);
 
     ctx.font = '11px monospace';
-    for (let i = 0; i < dim; i += 1) {
+    ctx.fillStyle = isDark ? '#D6D3CD' : '#2E2D2A';
+    ctx.textAlign = 'right';
+    for (let i = r0; i <= r1; i += 1) {
       const label = matrix.labels[i].slice(0, 20);
       const y = LABEL_MARGIN + i * cellSize + cellSize * 0.68;
-
-      ctx.fillStyle = isDark ? '#D6D3CD' : '#2E2D2A';
-      ctx.textAlign = 'right';
       ctx.fillText(label, LABEL_MARGIN - 8, y);
+    }
 
+    for (let i = c0; i <= c1; i += 1) {
+      const label = matrix.labels[i].slice(0, 20);
       ctx.save();
       ctx.translate(LABEL_MARGIN + i * cellSize + cellSize * 0.6, LABEL_MARGIN - 8);
       ctx.rotate(-Math.PI / 4);
@@ -93,42 +163,77 @@ export function DsmMatrixView({
       ctx.restore();
     }
 
-    for (let r = 0; r < dim; r += 1) {
-      for (let c = 0; c < dim; c += 1) {
-        const x = LABEL_MARGIN + c * cellSize;
-        const y = LABEL_MARGIN + r * cellSize;
+    // Batch diagonal, upper-triangle, and lower-triangle backgrounds into 3 single-path fills
+    if (r1 >= r0 && c1 >= c0) {
+      ctx.beginPath();
+      const diagStart = Math.max(r0, c0);
+      const diagEnd = Math.min(r1, c1);
+      for (let i = diagStart; i <= diagEnd; i += 1) {
+        const x = LABEL_MARGIN + i * cellSize;
+        const y = LABEL_MARGIN + i * cellSize;
+        ctx.rect(x + 1, y + 1, cellSize - 2, cellSize - 2);
+      }
+      ctx.fillStyle = isDark ? '#2A2926' : '#E7E3DC';
+      ctx.fill();
 
-        if (r === c) {
-          ctx.fillStyle = isDark ? '#2A2926' : '#E7E3DC';
-          ctx.fillRect(x + 1, y + 1, cellSize - 2, cellSize - 2);
-        } else {
-          ctx.fillStyle =
-            r < c
-              ? isDark
-                ? 'rgba(248, 113, 113, 0.04)'
-                : 'rgba(248, 113, 113, 0.06)'
-              : isDark
-              ? 'rgba(255,255,255,0.02)'
-              : 'rgba(0,0,0,0.02)';
-          ctx.fillRect(x + 1, y + 1, cellSize - 2, cellSize - 2);
-        }
-
-        const cell = cellLookup.get(`${r}:${c}`);
-        if (cell) {
-          ctx.fillStyle = cell.isUpperCycle ? '#F87171' : '#38BDF8';
-          ctx.fillRect(x + 2, y + 2, cellSize - 4, cellSize - 4);
-          ctx.fillStyle = '#0F172A';
-          ctx.font = 'bold 10px monospace';
-          ctx.textAlign = 'center';
-          ctx.fillText(
-            cell.weight > 99 ? '99+' : String(cell.weight),
-            x + cellSize / 2,
-            y + cellSize * 0.65
+      ctx.beginPath();
+      for (let r = r0; r <= r1; r += 1) {
+        const colStart = Math.max(c0, r + 1);
+        for (let c = colStart; c <= c1; c += 1) {
+          ctx.rect(
+            LABEL_MARGIN + c * cellSize + 1,
+            LABEL_MARGIN + r * cellSize + 1,
+            cellSize - 2,
+            cellSize - 2
           );
         }
       }
+      ctx.fillStyle = isDark ? 'rgba(248, 113, 113, 0.04)' : 'rgba(248, 113, 113, 0.06)';
+      ctx.fill();
+
+      ctx.beginPath();
+      for (let r = r0; r <= r1; r += 1) {
+        const colEnd = Math.min(c1, r - 1);
+        for (let c = c0; c <= colEnd; c += 1) {
+          ctx.rect(
+            LABEL_MARGIN + c * cellSize + 1,
+            LABEL_MARGIN + r * cellSize + 1,
+            cellSize - 2,
+            cellSize - 2
+          );
+        }
+      }
+      ctx.fillStyle = isDark ? 'rgba(255,255,255,0.02)' : 'rgba(0,0,0,0.02)';
+      ctx.fill();
     }
-  }, [canvasSize, cellLookup, cellSize, dim, matrix, themeMode]);
+
+    const visibleCells = filterVisibleDsmCells(matrix.cells, viewportWin);
+    ctx.font = 'bold 10px monospace';
+    ctx.textAlign = 'center';
+    for (const cell of visibleCells) {
+      const x = LABEL_MARGIN + cell.col * cellSize;
+      const y = LABEL_MARGIN + cell.row * cellSize;
+      ctx.fillStyle = cell.isUpperCycle ? '#F87171' : '#38BDF8';
+      ctx.fillRect(x + 2, y + 2, cellSize - 4, cellSize - 4);
+      ctx.fillStyle = '#0F172A';
+      ctx.fillText(
+        cell.weight > 99 ? '99+' : String(cell.weight),
+        x + cellSize / 2,
+        y + cellSize * 0.65
+      );
+    }
+
+    ctx.restore();
+  }, [cellSize, matrix, themeMode, viewportWin]);
+
+  const scrollRafRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden">
@@ -152,20 +257,43 @@ export function DsmMatrixView({
         {hovered && matrix && (
           <span className="font-mono-code text-[11px]" style={{ color: 'var(--text-primary)' }}>
             {matrix.labels[hovered.row]} → {matrix.labels[hovered.col]}
-            {hovered.cell ? ` (${hovered.cell.weight} refs${hovered.cell.isUpperCycle ? ' · CYCLE' : ''})` : ' (0 refs)'}
+            {hovered.cell
+              ? ` (${hovered.cell.weight} refs${hovered.cell.isUpperCycle ? ' · CYCLE' : ''})`
+              : ' (0 refs)'}
           </span>
         )}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
-        <div className="relative inline-block" style={{ width: canvasSize, height: canvasSize }}>
+      <div
+        ref={scrollContainerRef}
+        onScroll={(ev) => {
+          const target = ev.currentTarget;
+          if (scrollRafRef.current !== null) return;
+          scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = null;
+            const left = target.scrollLeft;
+            const top = target.scrollTop;
+            setScrollPos((prev) => (prev.left === left && prev.top === top ? prev : { left, top }));
+          });
+        }}
+        className="min-h-0 flex-1 overflow-auto"
+      >
+        <div
+          className="relative"
+          style={{ width: viewportWin.totalSize, height: viewportWin.totalSize }}
+        >
           <canvas
             ref={canvasRef}
+            style={{
+              position: 'absolute',
+              left: viewportWin.offsetX,
+              top: viewportWin.offsetY,
+            }}
             onMouseMove={(ev) => {
               const rect = ev.currentTarget.getBoundingClientRect();
               const hit = dsmHitTestCell(
-                ev.clientX - rect.left,
-                ev.clientY - rect.top,
+                ev.clientX - rect.left + viewportWin.offsetX,
+                ev.clientY - rect.top + viewportWin.offsetY,
                 cellSize,
                 LABEL_MARGIN,
                 dim
@@ -186,8 +314,8 @@ export function DsmMatrixView({
               if (!matrix) return;
               const rect = ev.currentTarget.getBoundingClientRect();
               const hit = dsmHitTestCell(
-                ev.clientX - rect.left,
-                ev.clientY - rect.top,
+                ev.clientX - rect.left + viewportWin.offsetX,
+                ev.clientY - rect.top + viewportWin.offsetY,
                 cellSize,
                 LABEL_MARGIN,
                 dim

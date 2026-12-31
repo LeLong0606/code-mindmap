@@ -22,6 +22,25 @@ internal sealed record GraphOutput(
     [property: JsonPropertyName("edges")] List<EdgeRecord> Edges,
     [property: JsonPropertyName("warnings")] List<string> Warnings);
 
+internal sealed class CaseInsensitiveEdgeKeyComparer : IEqualityComparer<(string From, string To)>
+{
+    public static readonly CaseInsensitiveEdgeKeyComparer Instance = new();
+
+    public bool Equals((string From, string To) x, (string From, string To) y)
+    {
+        return string.Equals(x.From, y.From, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.To, y.To, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public int GetHashCode((string From, string To) obj)
+    {
+        var hash = new HashCode();
+        hash.Add(obj.From, StringComparer.OrdinalIgnoreCase);
+        hash.Add(obj.To, StringComparer.OrdinalIgnoreCase);
+        return hash.ToHashCode();
+    }
+}
+
 internal static class Program
 {
     public static async Task<int> Main(string[] args)
@@ -153,29 +172,9 @@ internal static class Program
         }
 
         string normRoot = NormalizeDir(workspaceRoot);
-        var validDocs = new List<(Document Doc, string RelPath)>();
-
-        foreach (var proj in projects)
-        {
-            foreach (var doc in proj.Documents)
-            {
-                if (string.IsNullOrEmpty(doc.FilePath))
-                {
-                    continue;
-                }
-                if (IsGeneratedFile(doc.FilePath))
-                {
-                    continue;
-                }
-                if (!TryGetRelPath(normRoot, doc.FilePath, out string rel))
-                {
-                    continue;
-                }
-                validDocs.Add((doc, rel));
-            }
-        }
-
-        var edgeMap = new ConcurrentDictionary<(string From, string To), string>();
+        var relPathCache = new ConcurrentDictionary<string, string?>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var edgeMap = new ConcurrentDictionary<(string From, string To), string>(CaseInsensitiveEdgeKeyComparer.Instance);
         int processedDocs = 0;
 
         foreach (var proj in projects)
@@ -183,7 +182,7 @@ internal static class Program
             var projDocs = proj.Documents
                 .Where(d => !string.IsNullOrEmpty(d.FilePath)
                             && !IsGeneratedFile(d.FilePath!)
-                            && TryGetRelPath(normRoot, d.FilePath!, out _))
+                            && TryGetRelPathCached(normRoot, d.FilePath!, relPathCache, out _))
                 .ToList();
 
             if (projDocs.Count == 0)
@@ -196,7 +195,7 @@ internal static class Program
                 MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount / 2)
             }, async (doc, ct) =>
             {
-                if (!TryGetRelPath(normRoot, doc.FilePath!, out string fromRel))
+                if (!TryGetRelPathCached(normRoot, doc.FilePath!, relPathCache, out string fromRel))
                 {
                     return;
                 }
@@ -212,11 +211,21 @@ internal static class Program
 
                 foreach (var node in root.DescendantNodes())
                 {
+                    if ((node is IdentifierNameSyntax || node is GenericNameSyntax)
+                        && ((node.Parent is MemberAccessExpressionSyntax parentMae && parentMae.Name == node)
+                            || node.Parent is QualifiedNameSyntax
+                            || (node.Parent is ObjectCreationExpressionSyntax parentOce && parentOce.Type == node)
+                            || (node.Parent is SimpleBaseTypeSyntax parentSbt && parentSbt.Type == node)))
+                    {
+                        continue;
+                    }
+
                     ISymbol? symbol = node switch
                     {
                         ObjectCreationExpressionSyntax oce => model.GetSymbolInfo(oce.Type, ct).Symbol,
                         ImplicitObjectCreationExpressionSyntax ioce => model.GetTypeInfo(ioce, ct).Type,
                         SimpleBaseTypeSyntax sbt => model.GetSymbolInfo(sbt.Type, ct).Symbol,
+                        QualifiedNameSyntax qns when qns.Parent is not QualifiedNameSyntax => model.GetSymbolInfo(qns, ct).Symbol,
                         IdentifierNameSyntax ins => model.GetSymbolInfo(ins, ct).Symbol,
                         GenericNameSyntax gns => model.GetSymbolInfo(gns, ct).Symbol,
                         MemberAccessExpressionSyntax mae => model.GetSymbolInfo(mae, ct).Symbol,
@@ -246,7 +255,7 @@ internal static class Program
                         {
                             continue;
                         }
-                        if (!TryGetRelPath(normRoot, targetFile, out string toRel))
+                        if (!TryGetRelPathCached(normRoot, targetFile, relPathCache, out string toRel))
                         {
                             continue;
                         }
@@ -283,6 +292,24 @@ internal static class Program
     {
         string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         return full + Path.DirectorySeparatorChar;
+    }
+
+    private static bool TryGetRelPathCached(
+        string normRoot,
+        string filePath,
+        ConcurrentDictionary<string, string?> cache,
+        out string rel)
+    {
+        string? cached = cache.GetOrAdd(
+            filePath,
+            fp => TryGetRelPath(normRoot, fp, out string r) ? r : null);
+        if (cached is null)
+        {
+            rel = string.Empty;
+            return false;
+        }
+        rel = cached;
+        return true;
     }
 
     private static bool TryGetRelPath(string normRoot, string filePath, out string rel)
