@@ -103,15 +103,23 @@ pub fn ensure_private_dir(dir: &Path) {
     }
 }
 
-/// Reads at most `max_bytes` from a line-delimited reader, returning an explicit error if exceeded.
-pub fn read_line_capped<R: BufRead>(
+/// Appends raw bytes up to `max_bytes` total into `buf` from a line-delimited
+/// reader, preserving partial multi-byte UTF-8 sequences across
+/// `WouldBlock`/`TimedOut` retries until `\n`, EOF, or `max_bytes` overflow.
+pub fn read_line_bytes_capped_append<R: BufRead>(
     reader: &mut R,
-    buf: &mut String,
+    buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> io::Result<usize> {
-    buf.clear();
-    let mut limited = reader.by_ref().take((max_bytes + 1) as u64);
-    let n = limited.read_line(buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("line exceeded maximum allowed length of {max_bytes} bytes"),
+        ));
+    }
+    let remaining = max_bytes - buf.len();
+    let mut limited = reader.by_ref().take((remaining + 1) as u64);
+    let n = limited.read_until(b'\n', buf)?;
     if buf.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -121,14 +129,28 @@ pub fn read_line_capped<R: BufRead>(
     Ok(n)
 }
 
-pub fn read_confined_bytes_capped(
-    root: &Path,
+/// Reads at most `max_bytes` from a line-delimited reader, returning an explicit error if exceeded.
+pub fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    let mut raw = Vec::new();
+    let n = read_line_bytes_capped_append(reader, &mut raw, max_bytes)?;
+    let text = String::from_utf8(raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    *buf = text;
+    Ok(n)
+}
+
+pub fn read_confined_bytes_capped_canon(
+    canon_root: &Path,
     path: &Path,
     max_bytes: usize,
 ) -> io::Result<(Vec<u8>, bool)> {
-    let canon_root = fs::canonicalize(root)?;
     let canon_file = fs::canonicalize(path)?;
-    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+    if !canon_file.starts_with(canon_root) || !canon_file.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "path escapes workspace root or is not a regular file",
@@ -142,6 +164,15 @@ pub fn read_confined_bytes_capped(
         buf.truncate(max_bytes);
     }
     Ok((buf, truncated))
+}
+
+pub fn read_confined_bytes_capped(
+    root: &Path,
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, bool)> {
+    let canon_root = fs::canonicalize(root)?;
+    read_confined_bytes_capped_canon(&canon_root, path, max_bytes)
 }
 
 pub fn read_confined_file_capped(
@@ -172,6 +203,7 @@ pub fn read_file_prefix_capped(path: &Path, max_bytes: usize) -> io::Result<(Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufReader;
 
     #[test]
     fn p2_read_file_content_blocks_symlink_escape_and_truncates_over_cap() {
@@ -187,5 +219,72 @@ mod tests {
         let (txt, truncated) = read_confined_file_capped(&root, &inside, 64).unwrap();
         assert!(truncated);
         assert_eq!(txt.len(), 64);
+    }
+
+    struct ChunkedTimeoutReader {
+        steps: std::collections::VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Read for ChunkedTimeoutReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                Some(Ok(chunk)) => {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.steps.push_front(Ok(chunk[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn read_line_bytes_capped_append_preserves_multibyte_utf8_across_timed_out() {
+        let full = "data: {\"relPath\":\"src/Việt.ts\",\"action\":\"edit\"}\n".as_bytes();
+        // Split right inside the 3-byte UTF-8 character 'ệ'
+        let split_idx = full.windows(3).position(|w| w == "ệ".as_bytes()).unwrap() + 1;
+        let reader = ChunkedTimeoutReader {
+            steps: std::collections::VecDeque::from([
+                Ok(full[..split_idx].to_vec()),
+                Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")),
+                Ok(full[split_idx..].to_vec()),
+            ]),
+        };
+        let mut buf_reader = BufReader::new(reader);
+        let mut line_bytes = Vec::new();
+
+        let first = read_line_bytes_capped_append(&mut buf_reader, &mut line_bytes, 1024);
+        assert_eq!(first.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(line_bytes, full[..split_idx]);
+
+        let n = read_line_bytes_capped_append(&mut buf_reader, &mut line_bytes, 1024).unwrap();
+        assert!(n > 0);
+        assert_eq!(
+            std::str::from_utf8(&line_bytes).unwrap(),
+            "data: {\"relPath\":\"src/Việt.ts\",\"action\":\"edit\"}\n"
+        );
+
+        // Enforce cap across partial accumulation
+        let reader2 = ChunkedTimeoutReader {
+            steps: std::collections::VecDeque::from([
+                Ok(b"12345".to_vec()),
+                Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")),
+                Ok(b"67890\n".to_vec()),
+            ]),
+        };
+        let mut buf_reader2 = BufReader::new(reader2);
+        let mut line2 = Vec::new();
+        assert_eq!(
+            read_line_bytes_capped_append(&mut buf_reader2, &mut line2, 8)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        let overflow = read_line_bytes_capped_append(&mut buf_reader2, &mut line2, 8);
+        assert_eq!(overflow.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

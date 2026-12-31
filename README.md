@@ -8,13 +8,13 @@
   </p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-    <a href="https://github.com/LeLong0606/code-mindmap/releases/latest"><img src="https://img.shields.io/badge/Release-v0.3.0-10B981.svg" alt="Latest Release v0.3.0" /></a>
+    <a href="https://github.com/LeLong0606/code-mindmap/releases/latest"><img src="https://img.shields.io/badge/Release-v0.4.0-10B981.svg" alt="Latest Release v0.4.0" /></a>
     <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-24C8D8?logo=tauri&logoColor=white" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Backend-Rust%202021-DEA584?logo=rust&logoColor=black" alt="Rust" /></a>
     <a href="https://react.dev/"><img src="https://img.shields.io/badge/Frontend-React%2019%20%2B%20TS-61DAFB?logo=react&logoColor=black" alt="React 19" /></a>
   </p>
   <p>
-    <a href="https://github.com/LeLong0606/code-mindmap/releases/latest">Download v0.3.0</a> ·
+    <a href="https://github.com/LeLong0606/code-mindmap/releases/latest">Download v0.4.0</a> ·
     <a href="https://github.com/LeLong0606/code-mindmap/releases/download/v0.3.0/code-mindmap-v0.3.0-demo-1080p.mp4">Watch Full HD 1080p Demo (MP4)</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#connecting-ai-agents-via-mcp">MCP Server</a>
@@ -135,13 +135,13 @@ Download the Windows installer (`.exe` / `.msi`) or portable zip from the [**Lat
 # 1. Install frontend dependencies
 npm ci
 
-# 2. Run TypeScript & frontend unit tests (63 tests, Node native strip-types runner)
+# 2. Run TypeScript & frontend unit tests (79 tests, Node native strip-types runner)
 npm test
 
 # 3. Typecheck and build frontend assets
 npm run build
 
-# 4. Run Rust backend unit tests (79 tests)
+# 4. Run Rust backend unit tests (90 tests)
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # 5. Launch desktop app in dev mode

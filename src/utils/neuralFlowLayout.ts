@@ -92,6 +92,9 @@ export type FlowLayoutNode = {
   isCycle: boolean;
   folderKey: string;
   role: FlowRoleColor;
+  shortTitle: string;
+  badgeLabel: string | null;
+  badgeColor: string | null;
   subRows: Array<{ label: string; valueText: string; ratio: number; color: string }>;
   inputPort: { x: number; y: number };
   outputPort: { x: number; y: number };
@@ -199,8 +202,11 @@ export function selectHighSignalSubset(input: FlowSubsetInput): FlowSubsetResult
     if (hop2.has(file.id)) score += 40_000;
     if (cycleFileIds.has(file.id)) score += 30_000;
     if (file.isGodFile) score += 20_000;
-    if (folderNorm && file.relPath.replace(/\\/g, '/').toLowerCase().startsWith(folderNorm)) {
-      score += 25_000;
+    if (folderNorm) {
+      const relNorm = file.relPath.replace(/\\/g, '/').toLowerCase();
+      if (relNorm === folderNorm || relNorm.startsWith(`${folderNorm}/`)) {
+        score += 25_000;
+      }
     }
     return { file, score };
   });
@@ -249,6 +255,43 @@ export function selectHighSignalSubset(input: FlowSubsetInput): FlowSubsetResult
   };
 }
 
+function precomputeNodeCardDisplay(
+  file: FileNodeInfo,
+  isCycle: boolean,
+  isSpineHub: boolean
+): { shortTitle: string; badgeLabel: string | null; badgeColor: string | null } {
+  const slashIdx = file.relPath.lastIndexOf('/');
+  const baseName = slashIdx === -1 ? file.relPath : file.relPath.slice(slashIdx + 1);
+  const shortTitle = baseName.length <= 24 ? baseName : `${baseName.slice(0, 21)}...`;
+  if (isCycle) {
+    return { shortTitle, badgeLabel: 'CYCLE', badgeColor: '#FECACA' };
+  }
+  if (file.isGodFile) {
+    return { shortTitle, badgeLabel: 'GOD', badgeColor: '#FEF08A' };
+  }
+  if (isSpineHub) {
+    return { shortTitle, badgeLabel: 'HUB', badgeColor: '#CCFBF1' };
+  }
+  return { shortTitle, badgeLabel: null, badgeColor: null };
+}
+
+export function evalCubicBezierInto(
+  p0: { x: number; y: number },
+  cp1: { x: number; y: number },
+  cp2: { x: number; y: number },
+  p1: { x: number; y: number },
+  t: number,
+  out: { x: number; y: number }
+): void {
+  const u = 1 - t;
+  const uu = u * u;
+  const tt = t * t;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  out.x = uuu * p0.x + 3 * uu * t * cp1.x + 3 * u * tt * cp2.x + ttt * p1.x;
+  out.y = uuu * p0.y + 3 * uu * t * cp1.y + 3 * u * tt * cp2.y + ttt * p1.y;
+}
+
 export function evalCubicBezier(
   p0: { x: number; y: number },
   cp1: { x: number; y: number },
@@ -256,15 +299,9 @@ export function evalCubicBezier(
   p1: { x: number; y: number },
   t: number
 ): { x: number; y: number } {
-  const u = 1 - t;
-  const uu = u * u;
-  const tt = t * t;
-  const uuu = uu * u;
-  const ttt = tt * t;
-  return {
-    x: uuu * p0.x + 3 * uu * t * cp1.x + 3 * u * tt * cp2.x + ttt * p1.x,
-    y: uuu * p0.y + 3 * uu * t * cp1.y + 3 * u * tt * cp2.y + ttt * p1.y,
-  };
+  const out = { x: 0, y: 0 };
+  evalCubicBezierInto(p0, cp1, cp2, p1, t, out);
+  return out;
 }
 
 export function hitTestFlowNode(
@@ -464,6 +501,12 @@ export function layoutVerticalHubSpine(
       }
 
       const midY = cursorY + height / 2;
+      const { shortTitle, badgeLabel, badgeColor } = precomputeNodeCardDisplay(
+        f,
+        isCycle,
+        isSpineHub
+      );
+
       const node: FlowLayoutNode = {
         id: f.id,
         file: f,
@@ -477,6 +520,9 @@ export function layoutVerticalHubSpine(
         isCycle,
         folderKey: extractFolderKey(f.relPath),
         role,
+        shortTitle,
+        badgeLabel,
+        badgeColor,
         subRows,
         inputPort: { x, y: midY },
         outputPort: { x: x + FLOW_NODE_WIDTH, y: midY },

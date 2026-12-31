@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32String};
@@ -85,6 +85,7 @@ pub fn clamp_search_limit(limit: usize) -> usize {
 #[derive(Debug, Clone)]
 pub struct SearchFileMeta {
     pub file_id: FileId,
+    pub rel_path_rank: usize,
     pub ext_lower: String,
     pub dir_lower: String,
     pub base_lower: String,
@@ -94,6 +95,75 @@ pub struct SearchFileMeta {
     pub is_god: bool,
     pub in_cycle: bool,
     pub used_by_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct ScoredRef {
+    pub file_id: FileId,
+    pub symbol_idx: Option<usize>,
+    pub score: i32,
+    pub rel_path_rank: usize,
+}
+
+impl ScoredRef {
+    fn cmp_better(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.rel_path_rank.cmp(&other.rel_path_rank))
+            .then_with(|| self.symbol_idx.cmp(&other.symbol_idx))
+            .then_with(|| self.file_id.cmp(&other.file_id))
+    }
+}
+
+/// Max-heap wrapper ordered so `peek()` holds the worst of the top-K candidates.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct WorstFirst(pub ScoredRef);
+
+impl Ord for WorstFirst {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .0
+            .score
+            .cmp(&self.0.score)
+            .then_with(|| self.0.rel_path_rank.cmp(&other.0.rel_path_rank))
+            .then_with(|| self.0.symbol_idx.cmp(&other.0.symbol_idx))
+            .then_with(|| self.0.file_id.cmp(&other.0.file_id))
+    }
+}
+
+impl PartialOrd for WorstFirst {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Persistent per-worker scratch buffers reused across search queries to avoid
+/// per-keystroke `Matcher`, `BinaryHeap`, and `Vec` reallocations.
+pub struct SearchScratch {
+    pub path_matcher: Matcher,
+    pub sym_matcher: Matcher,
+    pub matched_indices: Vec<(usize, usize)>,
+    pub heap_buf: BinaryHeap<WorstFirst>,
+    pub scored_buf: Vec<ScoredRef>,
+}
+
+impl Default for SearchScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SearchScratch {
+    pub fn new() -> Self {
+        Self {
+            path_matcher: Matcher::new(Config::DEFAULT.match_paths()),
+            sym_matcher: Matcher::new(Config::DEFAULT),
+            matched_indices: Vec::with_capacity(256),
+            heap_buf: BinaryHeap::with_capacity(MAX_SEARCH_LIMIT + 1),
+            scored_buf: Vec::with_capacity(MAX_SEARCH_LIMIT + 1),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -111,8 +181,19 @@ impl SearchIndex {
         cycle_files: &HashSet<FileId>,
         used_by: &HashMap<FileId, Vec<RefEdge>>,
     ) -> Self {
+        let mut sorted_idx: Vec<usize> = (0..files.len()).collect();
+        sorted_idx.sort_unstable_by(|&a, &b| files[a].rel_path.cmp(&files[b].rel_path));
+        let mut ranks = vec![0usize; files.len()];
+        let mut current_rank = 0usize;
+        for (pos, &idx) in sorted_idx.iter().enumerate() {
+            if pos > 0 && files[idx].rel_path != files[sorted_idx[pos - 1]].rel_path {
+                current_rank = pos;
+            }
+            ranks[idx] = current_rank;
+        }
+
         let mut entries = Vec::with_capacity(files.len());
-        for f in files {
+        for (idx, f) in files.iter().enumerate() {
             let lower_rel = f.rel_path.to_ascii_lowercase();
             let (dir_lower, base_lower) = match lower_rel.rsplit_once('/') {
                 Some((d, b)) => (d.to_string(), b.to_string()),
@@ -133,6 +214,7 @@ impl SearchIndex {
 
             entries.push(SearchFileMeta {
                 file_id: f.id,
+                rel_path_rank: ranks[idx],
                 ext_lower,
                 dir_lower,
                 base_lower,
@@ -167,7 +249,19 @@ impl SearchIndex {
         true
     }
 
+    #[allow(dead_code)]
     pub fn search(&self, files: &[FileNode], query: &str, limit: usize) -> Vec<SearchHit> {
+        let mut scratch = SearchScratch::default();
+        self.search_with_scratch(files, query, limit, &mut scratch)
+    }
+
+    pub fn search_with_scratch(
+        &self,
+        files: &[FileNode],
+        query: &str,
+        limit: usize,
+        scratch: &mut SearchScratch,
+    ) -> Vec<SearchHit> {
         let limit = clamp_search_limit(limit);
         if limit == 0 || self.entries.is_empty() {
             return Vec::new();
@@ -188,109 +282,60 @@ impl SearchIndex {
                     .collect();
             }
 
-            let mut matched: Vec<(&SearchFileMeta, &FileNode)> = self
-                .entries
-                .iter()
-                .filter_map(|meta| {
-                    if Self::matches_filters(meta, &pq) {
-                        files.get(meta.file_id).map(|f| (meta, f))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            let cmp_filter = |a: &(&SearchFileMeta, &FileNode), b: &(&SearchFileMeta, &FileNode)| {
-                b.0.used_by_count
-                    .cmp(&a.0.used_by_count)
-                    .then_with(|| b.0.is_god.cmp(&a.0.is_god))
-                    .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
-            };
-            if matched.len() > limit {
-                matched.select_nth_unstable_by(limit - 1, cmp_filter);
-                matched.truncate(limit);
+            scratch.matched_indices.clear();
+            for (entry_idx, meta) in self.entries.iter().enumerate() {
+                if Self::matches_filters(meta, &pq) && files.get(meta.file_id).is_some() {
+                    scratch.matched_indices.push((entry_idx, meta.file_id));
+                }
             }
-            matched.sort_unstable_by(cmp_filter);
 
-            return matched
-                .into_iter()
-                .map(|(meta, f)| SearchHit {
-                    file_id: f.id,
-                    rel_path: f.rel_path.clone(),
-                    symbol: None,
-                    score: (meta.used_by_count as i32) + if meta.is_god { 50 } else { 0 },
+            let entries = &self.entries;
+            let cmp_filter = |a: &(usize, usize), b: &(usize, usize)| {
+                let ma = &entries[a.0];
+                let mb = &entries[b.0];
+                mb.used_by_count
+                    .cmp(&ma.used_by_count)
+                    .then_with(|| mb.is_god.cmp(&ma.is_god))
+                    .then_with(|| ma.rel_path_rank.cmp(&mb.rel_path_rank))
+            };
+            if scratch.matched_indices.len() > limit {
+                scratch
+                    .matched_indices
+                    .select_nth_unstable_by(limit - 1, cmp_filter);
+                scratch.matched_indices.truncate(limit);
+            }
+            scratch.matched_indices.sort_unstable_by(cmp_filter);
+
+            return scratch
+                .matched_indices
+                .iter()
+                .filter_map(|&(entry_idx, file_id)| {
+                    let meta = &entries[entry_idx];
+                    let f = files.get(file_id)?;
+                    Some(SearchHit {
+                        file_id: f.id,
+                        rel_path: f.rel_path.clone(),
+                        symbol: None,
+                        score: (meta.used_by_count as i32) + if meta.is_god { 50 } else { 0 },
+                    })
                 })
                 .collect();
         }
 
         let pattern = Pattern::parse(&pq.terms, CaseMatching::Smart, Normalization::Smart);
-        let mut path_matcher = Matcher::new(Config::DEFAULT.match_paths());
-        let mut sym_matcher = Matcher::new(Config::DEFAULT);
         let terms_lower = pq.terms.to_ascii_lowercase();
         let single_term = !terms_lower.contains(' ');
 
-        #[derive(Clone, Eq, PartialEq)]
-        struct ScoredRef {
-            file_id: FileId,
-            symbol_idx: Option<usize>,
-            score: i32,
-            rel_path_idx: FileId,
-        }
+        scratch.heap_buf.clear();
+        scratch.scored_buf.clear();
 
-        // Max-heap by "worst" item (lowest score, highest rel_path, highest symbol_idx)
-        // so heap.peek() is always the worst of the top-K candidates to evict.
-        let cmp_better = |a: &ScoredRef, b: &ScoredRef| {
-            b.score.cmp(&a.score).then_with(|| {
-                let ap = files.get(a.rel_path_idx).map_or("", |f| f.rel_path.as_str());
-                let bp = files.get(b.rel_path_idx).map_or("", |f| f.rel_path.as_str());
-                ap.cmp(bp).then_with(|| a.symbol_idx.cmp(&b.symbol_idx))
-            })
-        };
-
-        // Use a bounded vector/heap only pushing when better than threshold once full,
-        // or maintaining bounded BinaryHeap via wrapper.
-        struct WorstFirst<'a> {
-            item: ScoredRef,
-            files: &'a [FileNode],
-        }
-        impl Eq for WorstFirst<'_> {}
-        impl PartialEq for WorstFirst<'_> {
-            fn eq(&self, other: &Self) -> bool {
-                self.item == other.item
-            }
-        }
-        impl Ord for WorstFirst<'_> {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                // Reverse of cmp_better: worst item is Ordering::Greater so BinaryHeap puts worst at peek()
-                other.item.score.cmp(&self.item.score).then_with(|| {
-                    let ap = self
-                        .files
-                        .get(self.item.rel_path_idx)
-                        .map_or("", |f| f.rel_path.as_str());
-                    let bp = other
-                        .files
-                        .get(other.item.rel_path_idx)
-                        .map_or("", |f| f.rel_path.as_str());
-                    ap.cmp(bp).then_with(|| self.item.symbol_idx.cmp(&other.item.symbol_idx))
-                })
-            }
-        }
-        impl PartialOrd for WorstFirst<'_> {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        let mut heap: std::collections::BinaryHeap<WorstFirst<'_>> =
-            std::collections::BinaryHeap::with_capacity(limit + 1);
-
-        let mut push_candidate = |cand: ScoredRef| {
+        let push_candidate = |heap: &mut BinaryHeap<WorstFirst>, cand: ScoredRef| {
             if heap.len() < limit {
-                heap.push(WorstFirst { item: cand, files });
+                heap.push(WorstFirst(cand));
             } else if let Some(worst) = heap.peek() {
-                if cmp_better(&cand, &worst.item) == std::cmp::Ordering::Less {
+                if cand.cmp_better(&worst.0) == std::cmp::Ordering::Less {
                     heap.pop();
-                    heap.push(WorstFirst { item: cand, files });
+                    heap.push(WorstFirst(cand));
                 }
             }
         };
@@ -304,8 +349,12 @@ impl SearchIndex {
             };
 
             let graph_bonus = (meta.used_by_count.min(50) * 2) as i32;
-            let base_score = pattern.score(meta.base_utf32.slice(..), &mut path_matcher);
-            let rel_score = pattern.score(meta.rel_utf32.slice(..), &mut path_matcher);
+            let rel_score = pattern.score(meta.rel_utf32.slice(..), &mut scratch.path_matcher);
+            let base_score = if rel_score.is_some() {
+                pattern.score(meta.base_utf32.slice(..), &mut scratch.path_matcher)
+            } else {
+                None
+            };
 
             if let Some(best_path_raw) = match (base_score, rel_score) {
                 (Some(b), Some(r)) => Some(b.max(r) as i32),
@@ -324,16 +373,20 @@ impl SearchIndex {
                         total += 180;
                     }
                 }
-                push_candidate(ScoredRef {
-                    file_id: f.id,
-                    symbol_idx: None,
-                    score: total,
-                    rel_path_idx: f.id,
-                });
+                push_candidate(
+                    &mut scratch.heap_buf,
+                    ScoredRef {
+                        file_id: f.id,
+                        symbol_idx: None,
+                        score: total,
+                        rel_path_rank: meta.rel_path_rank,
+                    },
+                );
             }
 
             for (idx, sym_u32) in meta.symbols_utf32.iter().enumerate() {
-                if let Some(raw_score) = pattern.score(sym_u32.slice(..), &mut sym_matcher) {
+                if let Some(raw_score) = pattern.score(sym_u32.slice(..), &mut scratch.sym_matcher)
+                {
                     let mut total = raw_score as i32 + graph_bonus + 40;
                     if single_term {
                         let sym_name = &f.symbols[idx].name;
@@ -341,20 +394,29 @@ impl SearchIndex {
                             total += 320;
                         }
                     }
-                    push_candidate(ScoredRef {
-                        file_id: f.id,
-                        symbol_idx: Some(idx),
-                        score: total,
-                        rel_path_idx: f.id,
-                    });
+                    push_candidate(
+                        &mut scratch.heap_buf,
+                        ScoredRef {
+                            file_id: f.id,
+                            symbol_idx: Some(idx),
+                            score: total,
+                            rel_path_rank: meta.rel_path_rank,
+                        },
+                    );
                 }
             }
         }
 
-        let mut hits: Vec<ScoredRef> = heap.into_iter().map(|w| w.item).collect();
-        hits.sort_unstable_by(cmp_better);
+        scratch
+            .scored_buf
+            .extend(scratch.heap_buf.drain().map(|w| w.0));
+        scratch
+            .scored_buf
+            .sort_unstable_by(|a, b| a.cmp_better(b));
 
-        hits.into_iter()
+        scratch
+            .scored_buf
+            .iter()
             .filter_map(|h| {
                 let f = files.get(h.file_id)?;
                 Some(SearchHit {
@@ -590,5 +652,107 @@ mod tests {
             top2.iter().map(|h| (&h.rel_path, h.symbol.as_ref().map(|s| &s.name))).collect::<Vec<_>>(),
             all.iter().take(2).map(|h| (&h.rel_path, h.symbol.as_ref().map(|s| &s.name))).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn p2_search_scratch_reuses_vec_capacity_across_queries() {
+        let mut g = CodeGraph::default();
+        let total_files = 12_000usize;
+        for id in 0..total_files {
+            let folder = format!("Mod{:02}/Sub{:02}", id % 100, (id / 100) % 20);
+            let rel_path = if id == 5050 {
+                "Mod50/UI/OrderForm.cs".to_string()
+            } else {
+                format!("{folder}/LegacyEntity{id}.cs")
+            };
+            let syms: Vec<SymbolNode> = (0..5)
+                .map(|j| SymbolNode {
+                    name: if id == 5050 && j == 0 {
+                        "OrderForm".to_string()
+                    } else {
+                        format!("HandleEntity{id}Step{j}")
+                    },
+                    kind: SymbolKind::Method,
+                    line_start: j * 10 + 1,
+                    line_end: j * 10 + 8,
+                })
+                .collect();
+            g.files.push(FileNode {
+                id,
+                rel_path: rel_path.clone(),
+                abs_path: PathBuf::from(rel_path),
+                language: "csharp".into(),
+                mtime_ms: 1,
+                is_god_file: id % 200 == 0,
+                symbols: syms,
+                ..Default::default()
+            });
+        }
+        g.rebuild_adjacency(Vec::new());
+
+        let mut scratch = SearchScratch::new();
+
+        // Warm up with a large filter-only query and a fuzzy query
+        let filter_hits = g.search_with_scratch("ext:cs", 50, &mut scratch);
+        assert_eq!(filter_hits.len(), 50);
+        let cap_matched = scratch.matched_indices.capacity();
+        assert!(cap_matched >= 12_000, "expected >= 12000 capacity, got {cap_matched}");
+
+        let fuzzy_hits1 = g.search_with_scratch("ordfrm", 40, &mut scratch);
+        assert_eq!(
+            fuzzy_hits1.first().map(|h| h.rel_path.as_str()),
+            Some("Mod50/UI/OrderForm.cs")
+        );
+        let cap_heap = scratch.heap_buf.capacity();
+        let cap_scored = scratch.scored_buf.capacity();
+        assert!(cap_heap >= 40);
+        assert!(cap_scored >= 40);
+
+        // Consecutive queries must preserve capacity without shrinking or reallocating
+        let t0 = Instant::now();
+        let fuzzy_hits2 = g.search_with_scratch("ordfrm", 20, &mut scratch);
+        let _filter_hits2 = g.search_with_scratch("ext:cs dir:mod50", 20, &mut scratch);
+        let elapsed_us = t0.elapsed().as_micros();
+
+        println!(
+            "release scratch reuse (12k files / 60k symbols): combined={}us ({:.2}ms)",
+            elapsed_us,
+            elapsed_us as f64 / 1000.0
+        );
+
+        assert!(!fuzzy_hits2.is_empty());
+        assert_eq!(scratch.matched_indices.capacity(), cap_matched);
+        assert_eq!(scratch.heap_buf.capacity(), cap_heap);
+        assert_eq!(scratch.scored_buf.capacity(), cap_scored);
+
+        if !cfg!(debug_assertions) {
+            assert!(
+                elapsed_us < 10_000,
+                "Expected < 10ms combined scratch searches, got {elapsed_us}us"
+            );
+        }
+    }
+
+    #[test]
+    fn worst_first_breaks_ties_deterministically_by_file_id() {
+        let a = ScoredRef {
+            file_id: 2,
+            symbol_idx: None,
+            score: 100,
+            rel_path_rank: 5,
+        };
+        let b = ScoredRef {
+            file_id: 9,
+            symbol_idx: None,
+            score: 100,
+            rel_path_rank: 5,
+        };
+        assert_eq!(a.cmp_better(&b), std::cmp::Ordering::Less);
+        assert_eq!(WorstFirst(a).cmp(&WorstFirst(b)), std::cmp::Ordering::Less);
+
+        let mut heap = BinaryHeap::new();
+        heap.push(WorstFirst(a));
+        heap.push(WorstFirst(b));
+        assert_eq!(heap.peek().unwrap().0.file_id, 9);
     }
 }

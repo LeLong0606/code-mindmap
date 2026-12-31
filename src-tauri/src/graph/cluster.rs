@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Serialize;
 
-use crate::graph::model::{CodeGraph, FileId};
+use crate::graph::model::{CodeGraph, FileId, FileNode, RefEdge};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceTreeRow {
     pub id: String,
@@ -204,10 +204,136 @@ pub fn build_cluster_graph(g: &CodeGraph, depth: usize) -> ClusterGraphPayload {
     payload
 }
 
-#[derive(Default)]
-struct DirNode {
-    children_dirs: BTreeMap<String, DirNode>,
-    files: Vec<(String, FileId)>,
+#[derive(Debug, Clone)]
+pub struct CachedFileEntry {
+    pub name: String,
+    pub file_id: FileId,
+    pub rel_path: String,
+    pub lower_rel_path: String,
+    pub import_count: usize,
+    pub used_by_count: usize,
+    pub cycle_count: usize,
+    pub god_count: usize,
+    pub syntax_error_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CachedDirEntry {
+    pub name: String,
+    pub full_path: String,
+    pub parent: Option<usize>,
+    pub child_dirs: Vec<usize>,
+    pub files: Vec<CachedFileEntry>,
+    pub file_count: usize,
+    pub import_count: usize,
+    pub used_by_count: usize,
+    pub cycle_count: usize,
+    pub god_count: usize,
+    pub syntax_error_count: usize,
+}
+
+/// Flat arena cache of the workspace folder hierarchy with pre-sorted child directories
+/// and files, built once per graph index/rebuild to avoid per-click `BTreeMap` allocations.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceTreeCache {
+    pub dirs: Vec<CachedDirEntry>,
+    pub file_count: usize,
+}
+
+impl WorkspaceTreeCache {
+    pub fn build(
+        files: &[FileNode],
+        cycle_files: &HashSet<FileId>,
+        imports: &HashMap<FileId, Vec<RefEdge>>,
+        used_by: &HashMap<FileId, Vec<RefEdge>>,
+    ) -> Self {
+        let mut dirs = vec![CachedDirEntry::default()];
+        let mut child_lookup: Vec<HashMap<String, usize>> = vec![HashMap::new()];
+
+        for f in files {
+            let imp = imports.get(&f.id).map_or(0, Vec::len);
+            let used = used_by.get(&f.id).map_or(0, Vec::len);
+            let in_cycle = usize::from(cycle_files.contains(&f.id));
+            let is_god = usize::from(f.is_god_file);
+            let syn_err = f.syntax_error_count;
+
+            let mut parts_iter = f.rel_path.split('/').filter(|s| !s.is_empty());
+            let Some(mut prev_seg) = parts_iter.next() else {
+                continue;
+            };
+
+            dirs[0].file_count += 1;
+            dirs[0].import_count += imp;
+            dirs[0].used_by_count += used;
+            dirs[0].cycle_count += in_cycle;
+            dirs[0].god_count += is_god;
+            dirs[0].syntax_error_count += syn_err;
+
+            let mut cur_idx = 0usize;
+            for seg in parts_iter {
+                let d_name = prev_seg;
+                prev_seg = seg;
+
+                let next_idx = if let Some(&existing) = child_lookup[cur_idx].get(d_name) {
+                    existing
+                } else {
+                    let full_path = if dirs[cur_idx].full_path.is_empty() {
+                        d_name.to_string()
+                    } else {
+                        format!("{}/{}", dirs[cur_idx].full_path, d_name)
+                    };
+                    let new_idx = dirs.len();
+                    dirs.push(CachedDirEntry {
+                        name: d_name.to_string(),
+                        full_path,
+                        parent: Some(cur_idx),
+                        ..Default::default()
+                    });
+                    child_lookup.push(HashMap::new());
+                    child_lookup[cur_idx].insert(d_name.to_string(), new_idx);
+                    dirs[cur_idx].child_dirs.push(new_idx);
+                    new_idx
+                };
+
+                cur_idx = next_idx;
+                dirs[cur_idx].file_count += 1;
+                dirs[cur_idx].import_count += imp;
+                dirs[cur_idx].used_by_count += used;
+                dirs[cur_idx].cycle_count += in_cycle;
+                dirs[cur_idx].god_count += is_god;
+                dirs[cur_idx].syntax_error_count += syn_err;
+            }
+
+            dirs[cur_idx].files.push(CachedFileEntry {
+                name: prev_seg.to_string(),
+                file_id: f.id,
+                rel_path: f.rel_path.clone(),
+                lower_rel_path: f.rel_path.to_ascii_lowercase(),
+                import_count: imp,
+                used_by_count: used,
+                cycle_count: in_cycle,
+                god_count: is_god,
+                syntax_error_count: syn_err,
+            });
+        }
+
+        // Pre-sort child directories and files once so traversal needs zero sorting.
+        let dir_names: Vec<String> = dirs.iter().map(|d| d.name.clone()).collect();
+        for d in &mut dirs {
+            d.child_dirs
+                .sort_unstable_by(|&a, &b| dir_names[a].cmp(&dir_names[b]));
+            d.files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        }
+
+        Self {
+            dirs,
+            file_count: files.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FilteredDirAgg {
     file_count: usize,
     import_count: usize,
     used_by_count: usize,
@@ -216,181 +342,235 @@ struct DirNode {
     syntax_error_count: usize,
 }
 
-impl Drop for DirNode {
-    fn drop(&mut self) {
-        let mut stack: Vec<BTreeMap<String, DirNode>> = Vec::new();
-        if !self.children_dirs.is_empty() {
-            stack.push(std::mem::take(&mut self.children_dirs));
-        }
-        while let Some(map) = stack.pop() {
-            for (_, mut child) in map {
-                if !child.children_dirs.is_empty() {
-                    stack.push(std::mem::take(&mut child.children_dirs));
-                }
-            }
-        }
-    }
-}
-
-pub fn flatten_workspace_tree(
-    g: &CodeGraph,
+fn flatten_from_cache(
+    cache: &WorkspaceTreeCache,
     expanded_dirs: &HashSet<String>,
     filter: Option<&str>,
-) -> Vec<WorkspaceTreeRow> {
+    out_rows: &mut Vec<WorkspaceTreeRow>,
+) {
+    out_rows.clear();
+    if cache.dirs.is_empty() {
+        return;
+    }
+
     let filter_q = filter
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let mut effective_expanded = expanded_dirs.clone();
-    let cycle_files = &g.cycle_files;
-
-    let mut root = DirNode::default();
-    for f in &g.files {
-        if let Some(ref q) = filter_q {
-            if !f.rel_path.to_ascii_lowercase().contains(q) {
-                continue;
-            }
-            // Auto-expand all ancestor folders for any matching file
-            let parts: Vec<&str> = f.rel_path.split('/').filter(|s| !s.is_empty()).collect();
-            let mut acc = String::new();
-            for &d in parts.iter().take(parts.len().saturating_sub(1)) {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(d);
-                effective_expanded.insert(acc.clone());
-            }
-        }
-        let imp = g.imports.get(&f.id).map_or(0, |v| v.len());
-        let used = g.used_by.get(&f.id).map_or(0, |v| v.len());
-        let in_cycle = usize::from(cycle_files.contains(&f.id));
-        let is_god = usize::from(f.is_god_file);
-        let syn_err = f.syntax_error_count;
-
-        let parts: Vec<&str> = f.rel_path.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.is_empty() {
-            continue;
-        }
-        let (dirs, file_name) = parts.split_at(parts.len() - 1);
-
-        root.file_count += 1;
-        root.import_count += imp;
-        root.used_by_count += used;
-        root.cycle_count += in_cycle;
-        root.god_count += is_god;
-        root.syntax_error_count += syn_err;
-
-        let mut cur = &mut root;
-        for &d in dirs {
-            cur = cur.children_dirs.entry(d.to_string()).or_default();
-            cur.file_count += 1;
-            cur.import_count += imp;
-            cur.used_by_count += used;
-            cur.cycle_count += in_cycle;
-            cur.god_count += is_god;
-            cur.syntax_error_count += syn_err;
-        }
-        cur.files.push((file_name[0].to_string(), f.id));
-    }
-
-    enum TreeItem<'a> {
+    enum StackItem {
         Dir {
-            dir_name: &'a str,
-            child: &'a DirNode,
-            full_path: String,
+            dir_idx: usize,
             depth: usize,
         },
         File {
-            fname: &'a str,
-            fid: FileId,
+            dir_idx: usize,
+            file_idx: usize,
             depth: usize,
         },
     }
 
-    fn push_children<'a>(
-        node: &'a DirNode,
-        prefix: &str,
-        depth: usize,
-        stack: &mut Vec<TreeItem<'a>>,
-    ) {
-        let mut sorted_files: Vec<(&str, FileId)> =
-            node.files.iter().map(|(n, id)| (n.as_str(), *id)).collect();
-        sorted_files.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (fname, fid) in sorted_files.into_iter().rev() {
-            stack.push(TreeItem::File { fname, fid, depth });
-        }
-        for (dir_name, child) in node.children_dirs.iter().rev() {
-            let full_path = if prefix.is_empty() {
-                dir_name.clone()
-            } else {
-                format!("{prefix}/{dir_name}")
-            };
-            stack.push(TreeItem::Dir {
-                dir_name: dir_name.as_str(),
-                child,
-                full_path,
-                depth,
-            });
-        }
-    }
-
-    let mut rows = Vec::new();
-    let mut stack: Vec<TreeItem<'_>> = Vec::new();
-    push_children(&root, "", 0, &mut stack);
-
-    while let Some(item) = stack.pop() {
-        match item {
-            TreeItem::Dir {
-                dir_name,
-                child,
-                full_path,
-                depth,
-            } => {
-                let is_expanded = effective_expanded.contains(&full_path);
-                let has_children = !child.children_dirs.is_empty() || !child.files.is_empty();
-                rows.push(WorkspaceTreeRow {
-                    id: format!("dir:{full_path}"),
-                    name: dir_name.to_string(),
-                    path: full_path.clone(),
-                    kind: "dir".to_string(),
-                    depth,
-                    file_id: None,
-                    file_count: child.file_count,
-                    import_count: child.import_count,
-                    used_by_count: child.used_by_count,
-                    cycle_count: child.cycle_count,
-                    god_count: child.god_count,
-                    syntax_error_count: child.syntax_error_count,
-                    has_children,
-                    is_expanded,
-                });
-                if is_expanded {
-                    push_children(child, &full_path, depth + 1, &mut stack);
+    if let Some(ref q) = filter_q {
+        let mut aggs = vec![FilteredDirAgg::default(); cache.dirs.len()];
+        // Child indices are always strictly greater than parent indices because parents are created before children.
+        for dir_idx in (0..cache.dirs.len()).rev() {
+            let dir = &cache.dirs[dir_idx];
+            let mut local = aggs[dir_idx];
+            for fe in &dir.files {
+                if fe.lower_rel_path.contains(q.as_str()) {
+                    local.file_count += 1;
+                    local.import_count += fe.import_count;
+                    local.used_by_count += fe.used_by_count;
+                    local.cycle_count += fe.cycle_count;
+                    local.god_count += fe.god_count;
+                    local.syntax_error_count += fe.syntax_error_count;
                 }
             }
-            TreeItem::File { fname, fid, depth } => {
-                if let Some(f) = g.files.get(fid) {
-                    rows.push(WorkspaceTreeRow {
-                        id: format!("file:{fid}"),
-                        name: fname.to_string(),
-                        path: f.rel_path.clone(),
+            aggs[dir_idx] = local;
+            if local.file_count > 0 {
+                if let Some(p_idx) = dir.parent {
+                    aggs[p_idx].file_count += local.file_count;
+                    aggs[p_idx].import_count += local.import_count;
+                    aggs[p_idx].used_by_count += local.used_by_count;
+                    aggs[p_idx].cycle_count += local.cycle_count;
+                    aggs[p_idx].god_count += local.god_count;
+                    aggs[p_idx].syntax_error_count += local.syntax_error_count;
+                }
+            }
+        }
+
+        let push_filtered = |dir_idx: usize, depth: usize, stack: &mut Vec<StackItem>| {
+            let dir = &cache.dirs[dir_idx];
+            for (file_idx, fe) in dir.files.iter().enumerate().rev() {
+                if fe.lower_rel_path.contains(q.as_str()) {
+                    stack.push(StackItem::File {
+                        dir_idx,
+                        file_idx,
+                        depth,
+                    });
+                }
+            }
+            for &child_idx in dir.child_dirs.iter().rev() {
+                if aggs[child_idx].file_count > 0 {
+                    stack.push(StackItem::Dir {
+                        dir_idx: child_idx,
+                        depth,
+                    });
+                }
+            }
+        };
+
+        let mut stack = Vec::new();
+        push_filtered(0, 0, &mut stack);
+        while let Some(item) = stack.pop() {
+            match item {
+                StackItem::Dir { dir_idx, depth } => {
+                    let dir = &cache.dirs[dir_idx];
+                    let agg = aggs[dir_idx];
+                    let is_expanded = true;
+                    out_rows.push(WorkspaceTreeRow {
+                        id: format!("dir:{}", dir.full_path),
+                        name: dir.name.clone(),
+                        path: dir.full_path.clone(),
+                        kind: "dir".to_string(),
+                        depth,
+                        file_id: None,
+                        file_count: agg.file_count,
+                        import_count: agg.import_count,
+                        used_by_count: agg.used_by_count,
+                        cycle_count: agg.cycle_count,
+                        god_count: agg.god_count,
+                        syntax_error_count: agg.syntax_error_count,
+                        has_children: agg.file_count > 0,
+                        is_expanded,
+                    });
+                    if is_expanded {
+                        push_filtered(dir_idx, depth + 1, &mut stack);
+                    }
+                }
+                StackItem::File {
+                    dir_idx,
+                    file_idx,
+                    depth,
+                } => {
+                    let file = &cache.dirs[dir_idx].files[file_idx];
+                    out_rows.push(WorkspaceTreeRow {
+                        id: format!("file:{}", file.file_id),
+                        name: file.name.clone(),
+                        path: file.rel_path.clone(),
                         kind: "file".to_string(),
                         depth,
-                        file_id: Some(fid),
+                        file_id: Some(file.file_id),
                         file_count: 1,
-                        import_count: g.imports.get(&fid).map_or(0, |v| v.len()),
-                        used_by_count: g.used_by.get(&fid).map_or(0, |v| v.len()),
-                        cycle_count: usize::from(cycle_files.contains(&fid)),
-                        god_count: usize::from(f.is_god_file),
-                        syntax_error_count: f.syntax_error_count,
+                        import_count: file.import_count,
+                        used_by_count: file.used_by_count,
+                        cycle_count: file.cycle_count,
+                        god_count: file.god_count,
+                        syntax_error_count: file.syntax_error_count,
                         has_children: false,
                         is_expanded: false,
                     });
                 }
             }
         }
+        return;
     }
 
+    let push_unfiltered = |dir_idx: usize, depth: usize, stack: &mut Vec<StackItem>| {
+        let dir = &cache.dirs[dir_idx];
+        for file_idx in (0..dir.files.len()).rev() {
+            stack.push(StackItem::File {
+                dir_idx,
+                file_idx,
+                depth,
+            });
+        }
+        for &child_idx in dir.child_dirs.iter().rev() {
+            stack.push(StackItem::Dir {
+                dir_idx: child_idx,
+                depth,
+            });
+        }
+    };
+
+    let mut stack = Vec::new();
+    push_unfiltered(0, 0, &mut stack);
+    while let Some(item) = stack.pop() {
+        match item {
+            StackItem::Dir { dir_idx, depth } => {
+                let dir = &cache.dirs[dir_idx];
+                let is_expanded = expanded_dirs.contains(&dir.full_path);
+                let has_children = !dir.child_dirs.is_empty() || !dir.files.is_empty();
+                out_rows.push(WorkspaceTreeRow {
+                    id: format!("dir:{}", dir.full_path),
+                    name: dir.name.clone(),
+                    path: dir.full_path.clone(),
+                    kind: "dir".to_string(),
+                    depth,
+                    file_id: None,
+                    file_count: dir.file_count,
+                    import_count: dir.import_count,
+                    used_by_count: dir.used_by_count,
+                    cycle_count: dir.cycle_count,
+                    god_count: dir.god_count,
+                    syntax_error_count: dir.syntax_error_count,
+                    has_children,
+                    is_expanded,
+                });
+                if is_expanded {
+                    push_unfiltered(dir_idx, depth + 1, &mut stack);
+                }
+            }
+            StackItem::File {
+                dir_idx,
+                file_idx,
+                depth,
+            } => {
+                let file = &cache.dirs[dir_idx].files[file_idx];
+                out_rows.push(WorkspaceTreeRow {
+                    id: format!("file:{}", file.file_id),
+                    name: file.name.clone(),
+                    path: file.rel_path.clone(),
+                    kind: "file".to_string(),
+                    depth,
+                    file_id: Some(file.file_id),
+                    file_count: 1,
+                    import_count: file.import_count,
+                    used_by_count: file.used_by_count,
+                    cycle_count: file.cycle_count,
+                    god_count: file.god_count,
+                    syntax_error_count: file.syntax_error_count,
+                    has_children: false,
+                    is_expanded: false,
+                });
+            }
+        }
+    }
+}
+
+pub fn flatten_cached_workspace_tree(
+    g: &CodeGraph,
+    expanded_dirs: &HashSet<String>,
+    filter: Option<&str>,
+    out_rows: &mut Vec<WorkspaceTreeRow>,
+) {
+    if g.tree_cache.file_count == g.files.len()
+        && (!g.tree_cache.dirs.is_empty() || g.files.is_empty())
+    {
+        flatten_from_cache(&g.tree_cache, expanded_dirs, filter, out_rows);
+    } else {
+        let tmp = WorkspaceTreeCache::build(&g.files, &g.cycle_files, &g.imports, &g.used_by);
+        flatten_from_cache(&tmp, expanded_dirs, filter, out_rows);
+    }
+}
+
+#[allow(dead_code)]
+pub fn flatten_workspace_tree(
+    g: &CodeGraph,
+    expanded_dirs: &HashSet<String>,
+    filter: Option<&str>,
+) -> Vec<WorkspaceTreeRow> {
+    let mut rows = Vec::new();
+    flatten_cached_workspace_tree(g, expanded_dirs, filter, &mut rows);
     rows
 }
 
@@ -535,5 +715,78 @@ mod tests {
             })
             .unwrap();
         handle.join().expect("deep directory nesting must not stack overflow");
+    }
+
+    #[test]
+    fn p2_workspace_tree_cache_matches_flatten_output_and_avoids_rebuild() {
+        let mut g = CodeGraph::default();
+        let total = 2_400usize;
+        for id in 0..total {
+            let dir_a = format!("Module{:02}", id % 24);
+            let dir_b = format!("Sub{:02}", (id / 24) % 10);
+            let rel = if id == 0 {
+                "RootEntry.ts".to_string()
+            } else {
+                format!("{dir_a}/{dir_b}/File{id:04}.ts")
+            };
+            g.files.push(make_file(id, &rel, "typescript"));
+        }
+        g.files[1].is_god_file = true;
+        g.files[2].syntax_error_count = 2;
+        g.rebuild_adjacency(vec![
+            RefEdge {
+                from_file: 1,
+                to_file: 2,
+                kind: EdgeKind::Import,
+                symbol_hint: None,
+            },
+            RefEdge {
+                from_file: 2,
+                to_file: 1,
+                kind: EdgeKind::Import,
+                symbol_hint: None,
+            },
+        ]);
+
+        assert_eq!(g.tree_cache.file_count, total);
+
+        let mut expanded = HashSet::new();
+        expanded.insert("Module01".to_string());
+        expanded.insert("Module01/Sub00".to_string());
+
+        let mut out_rows = Vec::new();
+        flatten_cached_workspace_tree(&g, &expanded, None, &mut out_rows);
+        let direct = flatten_workspace_tree(&g, &expanded, None);
+        assert_eq!(out_rows, direct);
+        assert!(out_rows.iter().any(|r| r.path == "Module01/Sub00/File0001.ts" && r.depth == 2));
+
+        // Reuse capacity across repeated toggles and filter queries
+        let cap_before = out_rows.capacity();
+        let t0 = std::time::Instant::now();
+        for toggle in 0..20 {
+            if toggle % 2 == 0 {
+                expanded.insert("Module02".to_string());
+            } else {
+                expanded.remove("Module02");
+            }
+            flatten_cached_workspace_tree(&g, &expanded, None, &mut out_rows);
+            assert!(out_rows.capacity() >= cap_before);
+        }
+        let elapsed_us = t0.elapsed().as_micros();
+
+        // Filter auto-expands ancestors and sums only matching files
+        flatten_cached_workspace_tree(&g, &HashSet::new(), Some("File0001"), &mut out_rows);
+        assert_eq!(out_rows.len(), 3);
+        assert_eq!(out_rows[0].name, "Module01");
+        assert_eq!(out_rows[0].file_count, 1);
+        assert_eq!(out_rows[1].name, "Sub00");
+        assert_eq!(out_rows[2].name, "File0001.ts");
+
+        if !cfg!(debug_assertions) {
+            assert!(
+                elapsed_us < 20_000,
+                "Expected 20 toggles on 2.4k files < 20ms, got {elapsed_us}us"
+            );
+        }
     }
 }

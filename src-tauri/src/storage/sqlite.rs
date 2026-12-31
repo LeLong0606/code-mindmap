@@ -285,6 +285,7 @@ impl SqliteIndexStore {
         }))
     }
 
+    #[cfg(test)]
     pub fn upsert_batch(&mut self, records: &[CachedFileRecord]) -> Result<(), String> {
         let tx = self
             .conn

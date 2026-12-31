@@ -4,10 +4,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use serde::{Deserialize, Serialize};
 
-use crate::app_paths::read_line_capped;
+use crate::app_paths::{read_line_bytes_capped_append, read_line_capped};
 
 const MAX_META_FILE_BYTES: usize = 16 * 1024;
 const MAX_TOKEN_LEN: usize = 512;
@@ -22,7 +22,7 @@ pub struct BridgeMeta {
     pub token: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveFileEvent {
     pub rel_path: String,
@@ -76,9 +76,15 @@ where
         };
 
         loop {
-            while let Ok(next_path) = path_rx.try_recv() {
-                meta_path = next_path;
-                backoff_secs = 1;
+            loop {
+                match path_rx.try_recv() {
+                    Ok(next_path) => {
+                        meta_path = next_path;
+                        backoff_secs = 1;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
             }
 
             match connect_and_stream(&mut meta_path, &path_rx, &mut emit_dedup_status, &emit) {
@@ -95,7 +101,7 @@ where
                             meta_path = next_path;
                             backoff_secs = 1;
                         }
-                        Err(_) => {
+                        Err(RecvTimeoutError::Timeout) => {
                             backoff_secs = match backoff_secs {
                                 1 => 2,
                                 2 => 5,
@@ -103,6 +109,7 @@ where
                                 _ => 30,
                             };
                         }
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             }
@@ -207,15 +214,35 @@ where
         reason: None,
     });
 
-    let mut line = String::new();
+    let mut line_bytes: Vec<u8> = Vec::new();
     loop {
-        if let Ok(next_path) = path_rx.try_recv() {
-            *meta_path = next_path;
-            return Ok(());
+        match path_rx.try_recv() {
+            Ok(next_path) => {
+                *meta_path = next_path;
+                return Ok(());
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return Ok(()),
         }
-        match read_line_capped(&mut reader, &mut line, MAX_SSE_LINE_BYTES) {
-            Ok(0) => return Err("stream closed".to_string()),
+        match read_line_bytes_capped_append(&mut reader, &mut line_bytes, MAX_SSE_LINE_BYTES) {
+            Ok(0) => {
+                if !line_bytes.is_empty() {
+                    if let Ok(line) = std::str::from_utf8(&line_bytes) {
+                        let trimmed = line.trim();
+                        if let Some(json_str) = trimmed.strip_prefix("data:") {
+                            let payload = json_str.trim();
+                            if let Ok(ev) = serde_json::from_str::<LiveFileEvent>(payload) {
+                                emit(BridgeMsg::Event(ev));
+                            }
+                        }
+                    }
+                    line_bytes.clear();
+                }
+                return Err("stream closed".to_string());
+            }
             Ok(_) => {
+                let line = std::str::from_utf8(&line_bytes)
+                    .map_err(|e| format!("stream error: invalid utf-8 line: {e}"))?;
                 let trimmed = line.trim();
                 if let Some(json_str) = trimmed.strip_prefix("data:") {
                     let payload = json_str.trim();
@@ -223,6 +250,7 @@ where
                         emit(BridgeMsg::Event(ev));
                     }
                 }
+                line_bytes.clear();
             }
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock

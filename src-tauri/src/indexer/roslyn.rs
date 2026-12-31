@@ -397,6 +397,7 @@ pub fn run_roslyn_sidecar_with_cancel(
         .map_err(|e| format!("Failed to persist Roslyn temp path: {}", e.error))?;
     let _guard = TempOutputGuard::new(out_json.clone());
 
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = find_sidecar_invocation(target, root, &out_json)
         .ok_or_else(|| "Roslyn sidecar (tools/roslyn-graph) not found".to_string())?;
 

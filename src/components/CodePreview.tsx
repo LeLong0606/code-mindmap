@@ -117,8 +117,9 @@ export function CodePreview({
     if (startLine > visibleCount) {
       setShowAllLines(true);
     }
+    const clampedLine = Math.min(startLine, Math.max(1, visibleCount));
     const lineHeight = 19.5;
-    const targetTop = Math.max(0, (startLine - 5) * lineHeight);
+    const targetTop = Math.max(0, (clampedLine - 5) * lineHeight);
     scrollRef.current.scrollTo({ top: targetTop, behavior: 'smooth' });
   }, [highlightRange, file?.fileId, visibleCount]);
 
@@ -164,7 +165,7 @@ export function CodePreview({
                 color: 'var(--accent)',
               }}
             >
-              Show all {lines.length}L
+              {lines.length > 4000 ? `Show 4000L (of ${lines.length}L)` : `Show all ${lines.length}L`}
             </button>
           )}
           <button
@@ -173,7 +174,7 @@ export function CodePreview({
               void invoke('open_in_editor_cmd', {
                 fileId: file.fileId,
                 line: highlightRange ? highlightRange[0] : null,
-              });
+              }).catch(() => {});
             }}
             className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition hover:border-[var(--accent)]"
             style={{

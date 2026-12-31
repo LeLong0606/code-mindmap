@@ -147,8 +147,86 @@ export function pruneExpiredPulseTs(
   return next;
 }
 
-export function shouldFetchPreview(previewOpen: boolean, viewMode: StudioViewMode): boolean {
-  return previewOpen || viewMode === 'flow';
+export function buildMountedNodeIds(
+  nodeCols: ReadonlyMap<number, number>,
+  addedNodeIds: readonly (string | number)[]
+): Set<number> {
+  const mounted = new Set<number>(nodeCols.keys());
+  for (let i = 0; i < addedNodeIds.length; i += 1) {
+    const id = Number(addedNodeIds[i]);
+    if (Number.isFinite(id)) {
+      mounted.add(id);
+    }
+  }
+  return mounted;
+}
+
+export function filterMountedTrailEdges<TEdge extends { source: string; target: string }>(
+  edges: readonly TEdge[],
+  mountedIds: ReadonlySet<number>
+): TEdge[] {
+  return edges.filter(
+    (e) => mountedIds.has(Number(e.source)) && mountedIds.has(Number(e.target))
+  );
+}
+
+export function computeEarliestPulseExpiryDelay(
+  pulseTs: Readonly<Record<number, number>>,
+  nowMs: number,
+  ttlMs = LIVE_PULSE_TTL_MS
+): number | null {
+  let earliestTs = Infinity;
+  for (const ts of Object.values(pulseTs)) {
+    if (ts < earliestTs) {
+      earliestTs = ts;
+    }
+  }
+  if (!Number.isFinite(earliestTs)) {
+    return null;
+  }
+  // +1ms ensures `nowMs - ts > ttlMs` holds when the sweep timer executes
+  return Math.max(0, earliestTs + ttlMs - nowMs + 1);
+}
+
+export function pruneExpiredPulseState<TPulse>(
+  livePulses: Readonly<Record<number, TPulse>>,
+  flowPulseTs: Readonly<Record<number, number>>,
+  nowMs: number,
+  ttlMs = LIVE_PULSE_TTL_MS
+): {
+  livePulses: Record<number, TPulse>;
+  flowPulseTs: Record<number, number>;
+  changed: boolean;
+} {
+  const nextTs = pruneExpiredPulseTs(flowPulseTs, nowMs, ttlMs);
+  const tsCountBefore = Object.keys(flowPulseTs).length;
+  const tsCountAfter = Object.keys(nextTs).length;
+  const nextPulses: Record<number, TPulse> = {};
+  let pulsePruned = false;
+
+  for (const [key, pulse] of Object.entries(livePulses)) {
+    const id = Number(key);
+    if (id in nextTs) {
+      nextPulses[id] = pulse;
+    } else {
+      pulsePruned = true;
+    }
+  }
+
+  const changed = pulsePruned || tsCountAfter !== tsCountBefore;
+  return {
+    livePulses: changed ? nextPulses : { ...livePulses },
+    flowPulseTs: changed ? nextTs : { ...flowPulseTs },
+    changed,
+  };
+}
+
+export function shouldFetchPreview(
+  previewOpen: boolean,
+  viewMode: StudioViewMode,
+  flowDockOpen = true
+): boolean {
+  return viewMode === 'flow' ? flowDockOpen : previewOpen;
 }
 
 export function isCurrentRequestSeq(

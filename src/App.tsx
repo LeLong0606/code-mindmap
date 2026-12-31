@@ -95,6 +95,7 @@ import type {
   BridgeStatePayload,
   FileContentPayload,
   FileNodeInfo,
+  FlowSnapshotPayload,
   FullGraphPayload,
   GraphEnrichedPayload,
   ImpactPayload,
@@ -169,6 +170,7 @@ function MindMapStudio() {
   const previewFileRef = useRef(previewFile);
   previewFileRef.current = previewFile;
   const previewRequestSeqRef = useRef(0);
+  const inFlightPreviewFileIdRef = useRef<number | null>(null);
   const [highlightRange, setHighlightRange] = useState<[number, number] | null>(null);
   const [activeSymbol, setActiveSymbol] = useState<string | null>(null);
   const [symbolRefs, setSymbolRefs] = useState<SymbolRefPayload[]>([]);
@@ -217,6 +219,8 @@ function MindMapStudio() {
 
   const [bridgeMetaPath, setBridgeMetaPath] = useState('');
   const [bridgeOpen, setBridgeOpen] = useState(false);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
+  const [bridgeSaving, setBridgeSaving] = useState(false);
   const [zoomTier, setZoomTier] = useState<ReactFlowZoomTier>({
     isMacroZoom: false,
     showEdgeLabels: true,
@@ -234,9 +238,11 @@ function MindMapStudio() {
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
   const [flowMode, setFlowMode] = useState<FlowMode>('overview');
-  const [flowGraphData, setFlowGraphData] = useState<FullGraphPayload | null>(null);
+  const [flowGraphData, setFlowGraphData] = useState<FlowSnapshotPayload | null>(null);
   const [flowImpactPayload, setFlowImpactPayload] = useState<ImpactPayload | null>(null);
   const [flowDockOpen, setFlowDockOpen] = useState(true);
+  const flowDockOpenRef = useRef(flowDockOpen);
+  flowDockOpenRef.current = flowDockOpen;
   const [flowMotionPaused, setFlowMotionPaused] = useState(false);
   const [flowFitNonce, setFlowFitNonce] = useState(0);
   const [treeOpen, setTreeOpen] = useState(true);
@@ -294,6 +300,9 @@ function MindMapStudio() {
   const expandedBranchesRef = useRef<Map<string, Set<number>>>(new Map());
   const focusIdRef = useRef<number | null>(focusId);
   focusIdRef.current = focusId;
+  const focusRelPathRef = useRef<string | null>(null);
+  const canvasEpochRef = useRef(0);
+  const microDirtyRef = useRef(false);
 
   const reindexTimerRef = useRef<number | null>(null);
   const debouncedChangedPathsRef = useRef<Set<string>>(new Set());
@@ -323,34 +332,73 @@ function MindMapStudio() {
     }
   }, [themeMode]);
 
+  const refreshHealth = useCallback(async () => {
+    const capturedWsSeq = workspaceRequestSeqRef.current;
+    setHealthLoading(true);
+    try {
+      const res = await invoke<WorkspaceHealthPayload>('get_workspace_health_cmd');
+      if (capturedWsSeq === workspaceRequestSeqRef.current) {
+        setHealthData(res);
+      }
+    } catch {
+      if (capturedWsSeq === workspaceRequestSeqRef.current) {
+        setHealthData(null);
+      }
+    } finally {
+      if (capturedWsSeq === workspaceRequestSeqRef.current) {
+        setHealthLoading(false);
+      }
+    }
+  }, []);
+
   // Listen to live index progress events
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<IndexProgressPayload>('index-progress', (ev) => {
-      setIndexProgress(ev.payload);
+      if (!disposed) {
+        setIndexProgress(ev.payload);
+      }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
 
   // Listen to background Roslyn status & graph-enriched events
   useEffect(() => {
+    let disposed = false;
     let unlistenStatus: (() => void) | undefined;
     let unlistenEnriched: (() => void) | undefined;
     void listen<RoslynStatusPayload>('roslyn-status', (ev) => {
-      setRoslynStatus(ev.payload.status === 'none' ? null : ev.payload);
+      if (!disposed) {
+        setRoslynStatus(ev.payload.status === 'none' ? null : ev.payload);
+      }
     }).then((fn) => {
-      unlistenStatus = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlistenStatus = fn;
+      }
     });
     void listen<GraphEnrichedPayload>('graph-enriched', (ev) => {
+      if (disposed) return;
+      const capturedWsSeq = workspaceRequestSeqRef.current;
       setWorkspace((prev) => (prev ? { ...prev, edgeCount: ev.payload.edgeCount } : prev));
+      setGraphRefreshToken((token) => token + 1);
+      void refreshHealth();
       const curFocus = focusIdRef.current;
       if (curFocus !== null) {
         void invoke<NodeNeighborsPayload>('get_node_neighbors', { fileId: curFocus })
           .then((res) => {
+            if (disposed || capturedWsSeq !== workspaceRequestSeqRef.current) return;
             setNodes((prev) =>
               prev.map((n) =>
                 n.id === String(curFocus) ? { ...n, data: { ...n.data, file: res.node } } : n
@@ -360,13 +408,18 @@ function MindMapStudio() {
           .catch(() => {});
       }
     }).then((fn) => {
-      unlistenEnriched = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlistenEnriched = fn;
+      }
     });
     return () => {
+      disposed = true;
       unlistenStatus?.();
       unlistenEnriched?.();
     };
-  }, [setNodes]);
+  }, [refreshHealth, setNodes]);
 
   const loadPreview = useCallback(
     async (
@@ -376,6 +429,7 @@ function MindMapStudio() {
     ) => {
       const activeRequestId = requestId ?? workspaceRequestSeqRef.current;
       const previewSeq = ++previewRequestSeqRef.current;
+      inFlightPreviewFileIdRef.current = fileId;
       try {
         const content = await invoke<FileContentPayload>('read_file_content', { fileId });
         if (
@@ -392,16 +446,26 @@ function MindMapStudio() {
         setHighlightRange(range);
       } catch {
         // Ignore missing/unreadable files
+      } finally {
+        if (previewSeq === previewRequestSeqRef.current) {
+          inFlightPreviewFileIdRef.current = null;
+        }
       }
     },
     []
   );
 
   useEffect(() => {
-    if (previewOpen && focusId !== null && previewFile?.fileId !== focusId) {
+    if (
+      previewOpen &&
+      viewMode !== 'flow' &&
+      focusId !== null &&
+      previewFile?.fileId !== focusId &&
+      inFlightPreviewFileIdRef.current !== focusId
+    ) {
       void loadPreview(focusId, null);
     }
-  }, [focusId, loadPreview, previewFile?.fileId, previewOpen]);
+  }, [focusId, loadPreview, previewFile?.fileId, previewOpen, viewMode]);
 
   const handleSelectSymbol = useCallback(
     (fileId: number, sym: SymbolInfo) => {
@@ -607,6 +671,8 @@ function MindMapStudio() {
     async (fileId: number, range: [number, number] | null = null, requestId?: number) => {
       const activeRequestId = requestId ?? workspaceRequestSeqRef.current;
       if (activeRequestId !== workspaceRequestSeqRef.current) return;
+      canvasEpochRef.current += 1;
+      microDirtyRef.current = false;
       setImpactMode(null);
       setPathMode(null);
       setFullGraphMode(null);
@@ -617,6 +683,7 @@ function MindMapStudio() {
       expandedBranchesRef.current.clear();
       const res = await invoke<NodeNeighborsPayload>('get_node_neighbors', { fileId });
       if (activeRequestId !== workspaceRequestSeqRef.current) return;
+      focusRelPathRef.current = res.node.relPath;
 
       const initialNodes: Node<MindMapNodeData>[] = [];
       const initialEdges: Edge[] = [];
@@ -682,7 +749,7 @@ function MindMapStudio() {
       setNodes(positioned);
       setEdges(initialEdges);
       setFocusId(fileId);
-      if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+      if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
         void loadPreview(fileId, range, activeRequestId);
       }
       scheduleTimeout(() => {
@@ -698,11 +765,14 @@ function MindMapStudio() {
   const runImpactAnalysis = useCallback(
     async (targetId: number, depth = 3) => {
       try {
+        canvasEpochRef.current += 1;
+        microDirtyRef.current = false;
         const res = await invoke<ImpactPayload>('compute_impact_cmd', {
           fileId: targetId,
           maxDepth: depth,
           maxNodes: 40,
         });
+        focusRelPathRef.current = res.target.relPath;
         colRowsRef.current.clear();
         nodeColsRef.current.clear();
         expandedBranchesRef.current.clear();
@@ -739,7 +809,7 @@ function MindMapStudio() {
         setNodes(rebalanceAllColumns(nextNodes));
         setEdges(nextEdges);
         setFocusId(targetId);
-        if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+        if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
           void loadPreview(targetId, null);
         }
         setImpactMode({
@@ -762,6 +832,8 @@ function MindMapStudio() {
   const runTracePath = useCallback(
     async (fromId: number, toId: number, toLabel?: string) => {
       try {
+        canvasEpochRef.current += 1;
+        microDirtyRef.current = false;
         const res = await invoke<ShortestPathPayload | null>('find_shortest_path_cmd', {
           fromId,
           toId,
@@ -811,10 +883,11 @@ function MindMapStudio() {
           labelBgBorderRadius: 4,
         }));
 
+        focusRelPathRef.current = res.nodes[0].relPath;
         setNodes(rebalanceAllColumns(nextNodes));
         setEdges(nextEdges);
         setFocusId(fromId);
-        if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+        if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
           void loadPreview(fromId, null);
         }
         setPathMode({
@@ -842,6 +915,8 @@ function MindMapStudio() {
     ) => {
       const activeRequestId = requestId ?? workspaceRequestSeqRef.current;
       if (activeRequestId !== workspaceRequestSeqRef.current) return;
+      canvasEpochRef.current += 1;
+      microDirtyRef.current = false;
       const targetFocusId = preferredFocusId;
       setFullGraphWarningOpen(false);
       setViewMode('micro');
@@ -965,6 +1040,10 @@ function MindMapStudio() {
     previewFileRef,
     followRef,
     nodeColsRef,
+    fullGraphModeRef,
+    canvasEpochRef,
+    flowDockOpenRef,
+    nodesRef,
     allocPosition,
     makeFlowNode,
     setNodes,
@@ -974,6 +1053,53 @@ function MindMapStudio() {
     setCenter,
     scheduleTimeout,
   });
+
+  useEffect(() => {
+    if (focusId === null) {
+      focusRelPathRef.current = null;
+      return;
+    }
+    const fromNodes = nodes.find((n) => n.id === String(focusId))?.data.file.relPath;
+    if (fromNodes) {
+      focusRelPathRef.current = fromNodes;
+      return;
+    }
+    const fromFlow = flowGraphData?.nodes.find((n) => n.id === focusId)?.relPath;
+    if (fromFlow) {
+      focusRelPathRef.current = fromFlow;
+      return;
+    }
+    if (previewFile?.fileId === focusId) {
+      focusRelPathRef.current = previewFile.relPath;
+      return;
+    }
+    const fromTrail = trail.find((t) => t.fileId === focusId)?.relPath;
+    if (fromTrail) {
+      focusRelPathRef.current = fromTrail;
+      return;
+    }
+    const capturedWsSeq = workspaceRequestSeqRef.current;
+    const capturedFocusId = focusId;
+    void invoke<NodeNeighborsPayload>('get_node_neighbors', { fileId: capturedFocusId })
+      .then((res) => {
+        if (
+          capturedWsSeq === workspaceRequestSeqRef.current &&
+          focusIdRef.current === capturedFocusId
+        ) {
+          focusRelPathRef.current = res.node.relPath;
+        }
+      })
+      .catch(() => {});
+  }, [flowGraphData, focusId, nodes, previewFile, trail]);
+
+  useEffect(() => {
+    if (viewMode !== 'micro' || !microDirtyRef.current) return;
+    microDirtyRef.current = false;
+    const target = focusIdRef.current ?? workspaceRef.current?.initialFocusId ?? null;
+    if (target !== null) {
+      void seedFocusCanvas(target, null, workspaceRequestSeqRef.current);
+    }
+  }, [seedFocusCanvas, viewMode]);
 
   // Initial load: recent folders, bridge state & auto-restore last workspace on refresh
   useEffect(() => {
@@ -994,22 +1120,15 @@ function MindMapStudio() {
     return () => window.clearTimeout(timer);
   }, [setBridgeStatus]);
 
-  const refreshHealth = useCallback(async () => {
-    setHealthLoading(true);
-    try {
-      const res = await invoke<WorkspaceHealthPayload>('get_workspace_health_cmd');
-      setHealthData(res);
-    } catch {
-      setHealthData(null);
-    } finally {
-      setHealthLoading(false);
-    }
-  }, []);
-
   // Open & index workspace
   const openWorkspacePath = useCallback(
     async (folderPath: string, preferredFocusId: number | null = null) => {
       const requestId = ++workspaceRequestSeqRef.current;
+      ++previewRequestSeqRef.current;
+      canvasEpochRef.current += 1;
+      inFlightPreviewFileIdRef.current = null;
+      focusRelPathRef.current = null;
+      microDirtyRef.current = false;
       clearTrackedTimers();
       openingWorkspaceRootRef.current = folderPath;
       pendingOpeningChangedPathsRef.current.clear();
@@ -1021,6 +1140,10 @@ function MindMapStudio() {
       }
       let opened = false;
       resetTelemetry();
+      setPreviewFile(null);
+      setHighlightRange(null);
+      setActiveSymbol(null);
+      setSymbolRefs([]);
       setFullGraphMode(null);
       setFullGraphLoading(false);
       setHideOrphans(false);
@@ -1055,6 +1178,8 @@ function MindMapStudio() {
           setEdges([]);
           setFocusId(null);
           setPreviewFile(null);
+          setImpactMode(null);
+          setPathMode(null);
         }
       } catch (err) {
         if (requestId === workspaceRequestSeqRef.current) {
@@ -1089,9 +1214,10 @@ function MindMapStudio() {
 
       reindexInProgressRef.current = true;
       const requestId = ++workspaceRequestSeqRef.current;
-      const currentFocusPath = nodesRef.current.find(
-        (node) => node.id === String(focusIdRef.current)
-      )?.data.file.relPath;
+      const currentFocusPath =
+        focusRelPathRef.current ??
+        nodesRef.current.find((node) => node.id === String(focusIdRef.current))?.data.file.relPath ??
+        null;
       const currentPreviewPath = previewFileRef.current?.relPath;
       const currentMode = viewModeRef.current;
       const wasFullGraph = fullGraphModeRef.current !== null;
@@ -1105,8 +1231,6 @@ function MindMapStudio() {
         if (requestId !== workspaceRequestSeqRef.current) return;
         workspaceRef.current = summary;
         setWorkspace(summary);
-        setGraphRefreshToken((token) => token + 1);
-        clearTrail();
 
         const resolvedFocusId = currentFocusPath
           ? await invoke<number | null>('get_file_id_by_path_cmd', { relPath: currentFocusPath })
@@ -1116,7 +1240,18 @@ function MindMapStudio() {
           ? await invoke<number | null>('get_file_id_by_path_cmd', { relPath: currentPreviewPath })
           : null;
         if (requestId !== workspaceRequestSeqRef.current) return;
-        if (resolvedPreviewId !== null && shouldFetchPreview(previewOpenRef.current, currentMode)) {
+
+        if (resolvedFocusId === null) {
+          focusRelPathRef.current = null;
+        }
+        setFocusId(targetFocusId);
+        setGraphRefreshToken((token) => token + 1);
+        clearTrail();
+
+        if (
+          resolvedPreviewId !== null &&
+          shouldFetchPreview(previewOpenRef.current, currentMode, flowDockOpenRef.current)
+        ) {
           await loadPreview(resolvedPreviewId, null, requestId);
         } else if (currentPreviewPath && resolvedPreviewId === null) {
           setPreviewFile(null);
@@ -1125,7 +1260,18 @@ function MindMapStudio() {
         if (requestId !== workspaceRequestSeqRef.current) return;
 
         if (currentMode !== 'micro') {
-          setFocusId(targetFocusId);
+          microDirtyRef.current = true;
+          canvasEpochRef.current += 1;
+          colRowsRef.current.clear();
+          nodeColsRef.current.clear();
+          expandedBranchesRef.current.clear();
+          setImpactMode(null);
+          setPathMode(null);
+          setFullGraphMode(null);
+          setHideOrphans(false);
+          setFullGraphLens('none');
+          setNodes([]);
+          setEdges([]);
           void refreshHealth();
           return;
         }
@@ -1136,7 +1282,6 @@ function MindMapStudio() {
           setPreviewFile(null);
           setFullGraphMode(null);
         } else if (wasFullGraph) {
-          setFocusId(targetFocusId);
           await loadFullGraph(targetFocusId, resolvedPreviewId, requestId);
         } else {
           await seedFocusCanvas(targetFocusId, null, requestId);
@@ -1163,10 +1308,12 @@ function MindMapStudio() {
   refreshWorkspaceAfterChangesRef.current = refreshWorkspaceAfterChanges;
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<WorkspaceReindexRequiredPayload>(
       'workspace-reindex-required',
       (event) => {
+        if (disposed) return;
         const openingRoot = openingWorkspaceRootRef.current;
         if (openingRoot) {
           if (openingRoot === event.payload.root) {
@@ -1188,9 +1335,14 @@ function MindMapStudio() {
         }, 220);
       }
     ).then((dispose) => {
-      unlisten = dispose;
+      if (disposed) {
+        dispose();
+      } else {
+        unlisten = dispose;
+      }
     });
     return () => {
+      disposed = true;
       unlisten?.();
       if (reindexTimerRef.current !== null) {
         window.clearTimeout(reindexTimerRef.current);
@@ -1335,22 +1487,108 @@ function MindMapStudio() {
 
   const workspaceRoot = workspace?.root ?? null;
   const workspaceEdgeCount = workspace?.edgeCount ?? 0;
+  const lastMissingSnapshotFocusRef = useRef<number | null>(null);
+  const flowSnapshotSeqRef = useRef(0);
 
-  // Flow mode lazy graph fetch & impact synchronization
+  // Flow mode compact snapshot fetch (Layer 2 view-logic bounds <=140 nodes / <=420 edges)
   useEffect(() => {
+    lastMissingSnapshotFocusRef.current = null;
     if (viewMode !== 'flow' || !workspaceRoot) return;
     let cancelled = false;
-    void invoke<FullGraphPayload>('get_full_graph_cmd')
-      .then((res) => {
-        if (!cancelled) setFlowGraphData(res);
+    const snapSeq = ++flowSnapshotSeqRef.current;
+    const capturedWsSeq = workspaceRequestSeqRef.current;
+    void invoke<FlowSnapshotPayload | null>('get_flow_snapshot_cmd', {
+      focusFileId: focusIdRef.current,
+      selectedFolderPath,
+    })
+      .then(async (snap) => {
+        if (
+          cancelled ||
+          snapSeq !== flowSnapshotSeqRef.current ||
+          capturedWsSeq !== workspaceRequestSeqRef.current
+        ) {
+          return;
+        }
+        if (snap && Array.isArray(snap.nodes)) {
+          setFlowGraphData(snap);
+          return;
+        }
+        const full = await invoke<FullGraphPayload>('get_full_graph_cmd');
+        if (
+          !cancelled &&
+          snapSeq === flowSnapshotSeqRef.current &&
+          capturedWsSeq === workspaceRequestSeqRef.current
+        ) {
+          setFlowGraphData({
+            ...full,
+            totalFiles: full.nodes.length,
+            totalEdges: full.edges.length,
+            truncated: false,
+          });
+        }
       })
       .catch(() => {
-        if (!cancelled) setFlowGraphData(null);
+        if (
+          !cancelled &&
+          snapSeq === flowSnapshotSeqRef.current &&
+          capturedWsSeq === workspaceRequestSeqRef.current
+        ) {
+          setFlowGraphData(null);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [graphRefreshToken, viewMode, workspaceEdgeCount, workspaceRoot]);
+  }, [graphRefreshToken, selectedFolderPath, viewMode, workspaceEdgeCount, workspaceRoot]);
+
+  // Recenter Flow snapshot if the user jumps to a file outside the current truncated 140-node window
+  useEffect(() => {
+    if (
+      viewMode !== 'flow' ||
+      !workspaceRoot ||
+      !flowGraphData?.truncated ||
+      focusId === null ||
+      lastMissingSnapshotFocusRef.current === focusId ||
+      flowGraphData.nodes.some((n) => n.id === focusId)
+    ) {
+      return;
+    }
+    const targetFocusId = focusId;
+    lastMissingSnapshotFocusRef.current = targetFocusId;
+    let cancelled = false;
+    let settled = false;
+    const snapSeq = ++flowSnapshotSeqRef.current;
+    const capturedWsSeq = workspaceRequestSeqRef.current;
+    void invoke<FlowSnapshotPayload | null>('get_flow_snapshot_cmd', {
+      focusFileId: targetFocusId,
+      selectedFolderPath,
+    })
+      .then((snap) => {
+        settled = true;
+        if (
+          cancelled ||
+          snapSeq !== flowSnapshotSeqRef.current ||
+          capturedWsSeq !== workspaceRequestSeqRef.current
+        ) {
+          return;
+        }
+        if (snap && Array.isArray(snap.nodes)) {
+          setFlowGraphData(snap);
+        }
+      })
+      .catch(() => {
+        settled = true;
+        if (lastMissingSnapshotFocusRef.current === targetFocusId) {
+          lastMissingSnapshotFocusRef.current = null;
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (!settled && lastMissingSnapshotFocusRef.current === targetFocusId) {
+        lastMissingSnapshotFocusRef.current = null;
+      }
+    };
+  }, [flowGraphData, focusId, selectedFolderPath, viewMode, workspaceRoot]);
 
   useEffect(() => {
     if (!shouldFetchFlowImpact(viewMode, flowMode, focusId)) {
@@ -1375,7 +1613,15 @@ function MindMapStudio() {
   }, [flowMode, focusId, graphRefreshToken, viewMode]);
 
   useEffect(() => {
-    if (!shouldFetchFlowPreview(viewMode, flowDockOpen, focusId, previewFileRef.current?.fileId ?? null)) {
+    if (
+      !shouldFetchFlowPreview(
+        viewMode,
+        flowDockOpen,
+        focusId,
+        previewFileRef.current?.fileId ?? null
+      ) ||
+      inFlightPreviewFileIdRef.current === focusId
+    ) {
       return;
     }
     if (focusId !== null) {
@@ -1408,21 +1654,27 @@ function MindMapStudio() {
 
   const flowModuleLoads = useMemo(() => {
     if (viewMode !== 'flow' || !flowGraphData) return [];
-    return computeModuleLoads(flowGraphData.nodes, flowGraphData.cycleGroups, 9);
+    return (
+      flowGraphData.moduleLoads ??
+      computeModuleLoads(flowGraphData.nodes, flowGraphData.cycleGroups, 9)
+    );
   }, [flowGraphData, viewMode]);
+
+  const flowCycleGroupsCount = flowGraphData
+    ? (flowGraphData.totalCycleGroups ?? flowGraphData.cycleGroups.length)
+    : (healthData?.cycleGroupsCount ?? 0);
 
   const flowHudStats = useMemo(() => {
     return computeFlowHudStats({
-      totalFiles: flowGraphData?.nodes.length ?? workspace?.fileCount ?? 0,
-      totalEdges: flowGraphData?.edges.length ?? workspace?.edgeCount ?? 0,
+      totalFiles: flowGraphData?.totalFiles ?? workspace?.fileCount ?? 0,
+      totalEdges: flowGraphData?.totalEdges ?? workspace?.edgeCount ?? 0,
       activeCount: flowLayout?.nodes.length ?? 0,
       health: healthData,
-      cycleGroupsCount:
-        flowGraphData?.cycleGroups.length ?? healthData?.cycleGroupsCount ?? 0,
+      cycleGroupsCount: flowCycleGroupsCount,
       nodes: flowGraphData?.nodes ?? [],
       focusFileId: focusId,
     });
-  }, [flowGraphData, flowLayout, focusId, healthData, workspace]);
+  }, [flowCycleGroupsCount, flowGraphData, flowLayout, focusId, healthData, workspace]);
 
   // Sync live pulses, trail badges, focus & preview state ONLY for nodes that actually changed
   const trailSeqByFile = useMemo(() => {
@@ -1641,7 +1893,7 @@ function MindMapStudio() {
         setFollowAgent(false);
         const fid = trail[nextIdx].fileId;
         setFocusId(fid);
-        if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+        if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
           void loadPreview(fid, null);
         }
       } else if (e.altKey && e.key === 'ArrowRight' && trail.length > 0) {
@@ -1651,7 +1903,7 @@ function MindMapStudio() {
         setFollowAgent(false);
         const fid = trail[nextIdx].fileId;
         setFocusId(fid);
-        if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+        if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
           void loadPreview(fid, null);
         }
       }
@@ -1809,8 +2061,11 @@ function MindMapStudio() {
                     type="button"
                     onClick={() => {
                       setAnalyzeMenuOpen(false);
-                      setHealthOpen((v) => !v);
-                      void refreshHealth();
+                      const nextOpen = !healthOpen;
+                      setHealthOpen(nextOpen);
+                      if (nextOpen) {
+                        void refreshHealth();
+                      }
                     }}
                     className="cm-menu-item"
                   >
@@ -1982,7 +2237,10 @@ function MindMapStudio() {
 
           <button
             type="button"
-            onClick={() => setBridgeOpen((v) => !v)}
+            onClick={() => {
+              setBridgeError(null);
+              setBridgeOpen((v) => !v);
+            }}
             className="cm-btn-icon"
             title="ALE Bridge Settings"
           >
@@ -2004,7 +2262,9 @@ function MindMapStudio() {
             onSelectFile={(fid) => {
               if (viewModeRef.current === 'flow') {
                 setFocusId(fid);
-                void loadPreview(fid, null);
+                if (flowDockOpenRef.current) {
+                  void loadPreview(fid, null);
+                }
               } else {
                 handleDrillDownFile(fid);
               }
@@ -2013,6 +2273,19 @@ function MindMapStudio() {
         )}
         {/* Progressive Flow Canvas / Macro WebGL / DSM */}
         <div className="relative flex-1 overflow-hidden">
+          {workspace && indexError && (
+            <div className="absolute left-1/2 top-3 z-40 flex max-w-lg -translate-x-1/2 items-center gap-2 rounded-lg border border-red-500/40 bg-red-950/90 px-3 py-1.5 text-xs text-red-200 shadow-lg backdrop-blur">
+              <span className="truncate">{indexError}</span>
+              <button
+                type="button"
+                onClick={() => setIndexError(null)}
+                className="shrink-0 rounded px-1 text-red-300 hover:bg-red-500/20 hover:text-white"
+                title="Dismiss error"
+              >
+                ×
+              </button>
+            </div>
+          )}
           {!workspace && !indexing ? (
             <div className="flex h-full items-center justify-center p-6">
               <div
@@ -2327,12 +2600,17 @@ function MindMapStudio() {
                     onToggleDock={() => setFlowDockOpen((v) => !v)}
                     onFitView={() => setFlowFitNonce((n) => n + 1)}
                     truncatedCapInfo={
-                      flowSubset?.truncated
+                      flowGraphData?.truncated
                         ? {
-                            shown: flowSubset.nodes.length,
-                            total: flowSubset.totalFiles,
+                            shown: flowLayout?.nodes.length ?? flowGraphData.nodes.length,
+                            total: flowGraphData.totalFiles,
                           }
-                        : null
+                        : flowSubset?.truncated
+                          ? {
+                              shown: flowSubset.nodes.length,
+                              total: flowSubset.totalFiles,
+                            }
+                          : null
                     }
                   />
                   <div className="relative min-h-0 flex-1 overflow-hidden">
@@ -2554,7 +2832,7 @@ function MindMapStudio() {
               setFollowAgent(false);
               const fid = trail[nextIdx].fileId;
               setFocusId(fid);
-              if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+              if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
                 void loadPreview(fid, null);
               }
             }}
@@ -2572,7 +2850,7 @@ function MindMapStudio() {
               setFollowAgent(false);
               const fid = trail[nextIdx].fileId;
               setFocusId(fid);
-              if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+              if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
                 void loadPreview(fid, null);
               }
             }}
@@ -2589,7 +2867,7 @@ function MindMapStudio() {
               const last = trail[trail.length - 1];
               setActiveTrailIdx(trail.length - 1);
               setFocusId(last.fileId);
-              if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+              if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
                 void loadPreview(last.fileId, null);
               }
             }}
@@ -2620,7 +2898,7 @@ function MindMapStudio() {
                     setActiveTrailIdx(idx);
                     setFollowAgent(false);
                     setFocusId(step.fileId);
-                    if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current)) {
+                    if (shouldFetchPreview(previewOpenRef.current, viewModeRef.current, flowDockOpenRef.current)) {
                       void loadPreview(step.fileId, null);
                     }
                   }}
@@ -2649,8 +2927,11 @@ function MindMapStudio() {
           const nextMode = resolveNextViewModeAfterSearch(viewMode);
           setViewMode(nextMode);
           if (nextMode === 'flow') {
+            focusRelPathRef.current = hit.relPath;
             setFocusId(hit.fileId);
-            void loadPreview(hit.fileId, range);
+            if (flowDockOpenRef.current) {
+              void loadPreview(hit.fileId, range);
+            }
           } else {
             void seedFocusCanvas(hit.fileId, range);
           }
@@ -2662,18 +2943,20 @@ function MindMapStudio() {
         roslynStatus={roslynStatus}
         onTrustRoslyn={
           workspace
-            ? () => {
-                void invoke('trust_workspace_roslyn_cmd', { path: workspace.root }).catch((err) => {
+            ? () =>
+                invoke<void>('trust_workspace_roslyn_cmd', { path: workspace.root }).catch((err) => {
                   setIndexError(err instanceof Error ? err.message : String(err));
-                });
-              }
+                })
             : undefined
         }
         health={healthData}
         healthOpen={healthOpen}
         onToggleHealth={() => {
-          setHealthOpen((v) => !v);
-          void refreshHealth();
+          const nextOpen = !healthOpen;
+          setHealthOpen(nextOpen);
+          if (nextOpen) {
+            void refreshHealth();
+          }
         }}
         bridgeStatus={bridgeStatus}
         followAgent={followAgent}
@@ -2784,7 +3067,10 @@ function MindMapStudio() {
       {bridgeOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
-          onClick={() => setBridgeOpen(false)}
+          onClick={() => {
+            setBridgeError(null);
+            setBridgeOpen(false);
+          }}
         >
           <div
             className="w-full max-w-md rounded-2xl border p-5 shadow-2xl"
@@ -2797,7 +3083,10 @@ function MindMapStudio() {
             </p>
             <input
               value={bridgeMetaPath}
-              onChange={(e) => setBridgeMetaPath(e.target.value)}
+              onChange={(e) => {
+                setBridgeError(null);
+                setBridgeMetaPath(e.target.value);
+              }}
               className="font-mono-code mt-2 w-full rounded-lg border px-3 py-2 text-xs outline-none focus:border-[var(--accent)]"
               style={{
                 background: 'var(--bg-canvas)',
@@ -2805,10 +3094,16 @@ function MindMapStudio() {
                 color: 'var(--text-primary)',
               }}
             />
+            {bridgeError && (
+              <p className="mt-2 text-xs text-red-400">{bridgeError}</p>
+            )}
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setBridgeOpen(false)}
+                onClick={() => {
+                  setBridgeError(null);
+                  setBridgeOpen(false);
+                }}
                 className="rounded-lg border px-3 py-1.5 text-xs"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
@@ -2816,14 +3111,23 @@ function MindMapStudio() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  void invoke('set_bridge_path', { path: bridgeMetaPath });
-                  setBridgeOpen(false);
+                disabled={bridgeSaving}
+                onClick={async () => {
+                  setBridgeError(null);
+                  setBridgeSaving(true);
+                  try {
+                    await invoke('set_bridge_path', { path: bridgeMetaPath });
+                    setBridgeOpen(false);
+                  } catch (err) {
+                    setBridgeError(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setBridgeSaving(false);
+                  }
                 }}
-                className="rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
+                className="rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60"
                 style={{ background: 'var(--accent)' }}
               >
-                Apply & Reconnect
+                {bridgeSaving ? 'Applying…' : 'Apply & Reconnect'}
               </button>
             </div>
           </div>

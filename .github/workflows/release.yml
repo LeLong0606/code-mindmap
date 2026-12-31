@@ -64,6 +64,7 @@ jobs:
           releaseBody: "Download the Windows installer or portable archive below. Signed auto-updater metadata (`latest.json`) is attached for automatic updates."
           releaseDraft: false
           prerelease: false
+          args: --bundles nsis,msi
 
       - name: Package portable exe zip + SHA256SUMS
         shell: pwsh
@@ -159,4 +160,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
-          args: --target universal-apple-darwin
+          args: --target universal-apple-darwin --bundles app,dmg
+
+      - name: Verify macOS release build (unsigned fallback)
+        if: steps.check_apple.outputs.has_cert == 'false'
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol

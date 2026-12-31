@@ -3,7 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { dsmHitTestCell } from '../utils/binaryGraphDecoder.ts';
 import {
   computeDsmViewportWindow,
-  filterVisibleDsmCells,
+  isDsmCellVisible,
+  packDsmCellKey,
 } from '../utils/dsmViewport.ts';
 import type { DsmCellPayload, DsmMatrixPayload } from '../types.ts';
 
@@ -81,17 +82,23 @@ export function DsmMatrixView({
     setHovered(null);
   }, [workspaceKey, depth]);
 
+  useEffect(() => {
+    setHovered(null);
+  }, [matrix, refreshToken]);
+
+  const dim = matrix?.labels.length ?? 0;
+
   const cellLookup = useMemo(() => {
-    const map = new Map<string, DsmCellPayload>();
+    const map = new Map<number, DsmCellPayload>();
     if (matrix) {
-      for (const c of matrix.cells) {
-        map.set(`${c.row}:${c.col}`, c);
+      for (let i = 0; i < matrix.cells.length; i += 1) {
+        const c = matrix.cells[i];
+        map.set(packDsmCellKey(c.row, c.col, dim), c);
       }
     }
     return map;
-  }, [matrix]);
+  }, [dim, matrix]);
 
-  const dim = matrix?.labels.length ?? 0;
   const cellSize = dim > 40 ? 18 : dim > 20 ? 22 : 28;
 
   const viewportWin = useMemo(
@@ -112,9 +119,16 @@ export function DsmMatrixView({
   // Draw only the visible viewport slice when data, dimensions, theme, or scroll window changes
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !matrix) return;
+    if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    if (!matrix) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.restore();
+      return;
+    }
 
     const {
       canvasWidth,
@@ -138,30 +152,13 @@ export function DsmMatrixView({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isDark = themeMode === 'dark';
-    ctx.fillStyle = isDark ? '#141413' : '#FAF8F5';
+    const bgColor = isDark ? '#141413' : '#FAF8F5';
+    const labelColor = isDark ? '#D6D3CD' : '#2E2D2A';
+    ctx.fillStyle = bgColor;
     ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 
     ctx.save();
     ctx.translate(-offsetX, -offsetY);
-
-    ctx.font = '11px monospace';
-    ctx.fillStyle = isDark ? '#D6D3CD' : '#2E2D2A';
-    ctx.textAlign = 'right';
-    for (let i = r0; i <= r1; i += 1) {
-      const label = matrix.labels[i].slice(0, 20);
-      const y = LABEL_MARGIN + i * cellSize + cellSize * 0.68;
-      ctx.fillText(label, LABEL_MARGIN - 8, y);
-    }
-
-    for (let i = c0; i <= c1; i += 1) {
-      const label = matrix.labels[i].slice(0, 20);
-      ctx.save();
-      ctx.translate(LABEL_MARGIN + i * cellSize + cellSize * 0.6, LABEL_MARGIN - 8);
-      ctx.rotate(-Math.PI / 4);
-      ctx.textAlign = 'left';
-      ctx.fillText(label, 0, 0);
-      ctx.restore();
-    }
 
     // Batch diagonal, upper-triangle, and lower-triangle backgrounds into 3 single-path fills
     if (r1 >= r0 && c1 >= c0) {
@@ -205,26 +202,89 @@ export function DsmMatrixView({
       }
       ctx.fillStyle = isDark ? 'rgba(255,255,255,0.02)' : 'rgba(0,0,0,0.02)';
       ctx.fill();
-    }
 
-    const visibleCells = filterVisibleDsmCells(matrix.cells, viewportWin);
-    ctx.font = 'bold 10px monospace';
-    ctx.textAlign = 'center';
-    for (const cell of visibleCells) {
-      const x = LABEL_MARGIN + cell.col * cellSize;
-      const y = LABEL_MARGIN + cell.row * cellSize;
-      ctx.fillStyle = cell.isUpperCycle ? '#F87171' : '#38BDF8';
-      ctx.fillRect(x + 2, y + 2, cellSize - 4, cellSize - 4);
-      ctx.fillStyle = '#0F172A';
-      ctx.fillText(
-        cell.weight > 99 ? '99+' : String(cell.weight),
-        x + cellSize / 2,
-        y + cellSize * 0.65
-      );
+      const drawActiveCell = (cell: DsmCellPayload) => {
+        const x = LABEL_MARGIN + cell.col * cellSize;
+        const y = LABEL_MARGIN + cell.row * cellSize;
+        ctx.fillStyle = cell.isUpperCycle ? '#F87171' : '#38BDF8';
+        ctx.fillRect(x + 2, y + 2, cellSize - 4, cellSize - 4);
+        ctx.fillStyle = '#0F172A';
+        ctx.fillText(
+          cell.weight > 99 ? '99+' : String(cell.weight),
+          x + cellSize / 2,
+          y + cellSize * 0.65
+        );
+      };
+
+      const visibleArea = (r1 - r0 + 1) * (c1 - c0 + 1);
+      ctx.font = 'bold 10px monospace';
+      ctx.textAlign = 'center';
+      if (visibleArea < matrix.cells.length) {
+        for (let r = r0; r <= r1; r += 1) {
+          for (let c = c0; c <= c1; c += 1) {
+            const cell = cellLookup.get(packDsmCellKey(r, c, dim));
+            if (cell) {
+              drawActiveCell(cell);
+            }
+          }
+        }
+      } else {
+        for (let i = 0; i < matrix.cells.length; i += 1) {
+          const cell = matrix.cells[i];
+          if (!isDsmCellVisible(cell, viewportWin)) continue;
+          drawActiveCell(cell);
+        }
+      }
     }
 
     ctx.restore();
-  }, [cellSize, matrix, themeMode, viewportWin]);
+
+    // Pinned left row headers over opaque strip background
+    if (canvasHeight > LABEL_MARGIN) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, LABEL_MARGIN, LABEL_MARGIN, canvasHeight - LABEL_MARGIN);
+      ctx.clip();
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(0, LABEL_MARGIN, LABEL_MARGIN, canvasHeight - LABEL_MARGIN);
+      ctx.font = '11px monospace';
+      ctx.fillStyle = labelColor;
+      ctx.textAlign = 'right';
+      for (let i = r0; i <= r1; i += 1) {
+        const label = matrix.labels[i].slice(0, 20);
+        const y = LABEL_MARGIN + i * cellSize + cellSize * 0.68 - offsetY;
+        ctx.fillText(label, LABEL_MARGIN - 8, y);
+      }
+      ctx.restore();
+    }
+
+    // Pinned top rotated column headers over opaque strip background
+    if (canvasWidth > LABEL_MARGIN) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(LABEL_MARGIN, 0, canvasWidth - LABEL_MARGIN, LABEL_MARGIN);
+      ctx.clip();
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(LABEL_MARGIN, 0, canvasWidth - LABEL_MARGIN, LABEL_MARGIN);
+      ctx.font = '11px monospace';
+      ctx.fillStyle = labelColor;
+      for (let i = c0; i <= c1; i += 1) {
+        const label = matrix.labels[i].slice(0, 20);
+        const x = LABEL_MARGIN + i * cellSize + cellSize * 0.6 - offsetX;
+        ctx.save();
+        ctx.translate(x, LABEL_MARGIN - 8);
+        ctx.rotate(-Math.PI / 4);
+        ctx.textAlign = 'left';
+        ctx.fillText(label, 0, 0);
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    // Top-left corner mask so scrolled headers/cells never bleed into the origin box
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, LABEL_MARGIN, LABEL_MARGIN);
+  }, [cellLookup, cellSize, dim, matrix, themeMode, viewportWin]);
 
   const scrollRafRef = useRef<number | null>(null);
   useEffect(() => {
@@ -268,6 +328,7 @@ export function DsmMatrixView({
         ref={scrollContainerRef}
         onScroll={(ev) => {
           const target = ev.currentTarget;
+          setHovered((prev) => (prev === null ? prev : null));
           if (scrollRafRef.current !== null) return;
           scrollRafRef.current = requestAnimationFrame(() => {
             scrollRafRef.current = null;
@@ -291,9 +352,15 @@ export function DsmMatrixView({
             }}
             onMouseMove={(ev) => {
               const rect = ev.currentTarget.getBoundingClientRect();
+              const localX = ev.clientX - rect.left;
+              const localY = ev.clientY - rect.top;
+              if (localX < LABEL_MARGIN || localY < LABEL_MARGIN) {
+                setHovered((prev) => (prev === null ? prev : null));
+                return;
+              }
               const hit = dsmHitTestCell(
-                ev.clientX - rect.left + viewportWin.offsetX,
-                ev.clientY - rect.top + viewportWin.offsetY,
+                localX + viewportWin.offsetX,
+                localY + viewportWin.offsetY,
                 cellSize,
                 LABEL_MARGIN,
                 dim
@@ -306,16 +373,19 @@ export function DsmMatrixView({
               setHovered((prev) =>
                 prev && prev.row === row && prev.col === col
                   ? prev
-                  : { row, col, cell: cellLookup.get(`${row}:${col}`) }
+                  : { row, col, cell: cellLookup.get(packDsmCellKey(row, col, dim)) }
               );
             }}
             onMouseLeave={() => setHovered(null)}
             onClick={(ev) => {
               if (!matrix) return;
               const rect = ev.currentTarget.getBoundingClientRect();
+              const localX = ev.clientX - rect.left;
+              const localY = ev.clientY - rect.top;
+              if (localX < LABEL_MARGIN || localY < LABEL_MARGIN) return;
               const hit = dsmHitTestCell(
-                ev.clientX - rect.left + viewportWin.offsetX,
-                ev.clientY - rect.top + viewportWin.offsetY,
+                localX + viewportWin.offsetX,
+                localY + viewportWin.offsetY,
                 cellSize,
                 LABEL_MARGIN,
                 dim

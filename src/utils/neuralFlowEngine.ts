@@ -523,7 +523,10 @@ export function computeFlowHudStats(params: {
   const short = focused
     ? `@${focused.relPath.split('/').pop() ?? focused.relPath}`
     : '@none';
-  const god = params.nodes.filter((n) => n.isGodFile).length;
+  const god = Math.max(
+    params.health?.godFiles.length ?? 0,
+    params.nodes.filter((n) => n.isGodFile).length
+  );
 
   return {
     files: params.totalFiles,

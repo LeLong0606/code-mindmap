@@ -130,6 +130,64 @@ pub struct WorkspaceHealthPayload {
     pub syntax_warning_files: Vec<HealthFileEntry>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolPayload {
+    pub name: String,
+    pub kind: String,
+    pub line_start: usize,
+    pub line_end: usize,
+}
+
+impl From<&SymbolNode> for SymbolPayload {
+    fn from(s: &SymbolNode) -> Self {
+        Self {
+            name: s.name.clone(),
+            kind: s.kind.label().to_string(),
+            line_start: s.line_start,
+            line_end: s.line_end,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileNodePayload {
+    pub id: FileId,
+    pub rel_path: String,
+    pub language: String,
+    pub symbols: Vec<SymbolPayload>,
+    pub import_count: usize,
+    pub used_by_count: usize,
+    pub is_god_file: bool,
+    pub syntax_error_count: usize,
+    pub has_designer_merged: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImpactEdgePayload {
+    pub from_file: FileId,
+    pub to_file: FileId,
+    pub symbol_hint: Option<String>,
+}
+
+pub fn to_file_payload(g: &CodeGraph, f: &FileNode) -> FileNodePayload {
+    let import_count = g.imports.get(&f.id).map_or(0, Vec::len);
+    let used_by_count = g.used_by.get(&f.id).map_or(0, Vec::len);
+    FileNodePayload {
+        id: f.id,
+        rel_path: f.rel_path.clone(),
+        language: f.language.clone(),
+        symbols: f.symbols.iter().take(12).map(SymbolPayload::from).collect(),
+        import_count,
+        used_by_count,
+        is_god_file: f.is_god_file,
+        syntax_error_count: f.syntax_error_count,
+        has_designer_merged: f.has_designer_merged,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CodeGraph {
     #[allow(dead_code)]
@@ -142,6 +200,7 @@ pub struct CodeGraph {
     pub cycle_files: HashSet<FileId>,
     pub cycle_groups: Vec<Vec<FileId>>,
     pub search_index: crate::graph::search::SearchIndex,
+    pub tree_cache: crate::graph::cluster::WorkspaceTreeCache,
     pub index_duration_ms: u128,
     pub from_cache: bool,
 }
@@ -191,8 +250,34 @@ impl CodeGraph {
         }
         self.search_index =
             crate::graph::search::SearchIndex::build(&self.files, &self.cycle_files, &self.used_by);
+        self.tree_cache = crate::graph::cluster::WorkspaceTreeCache::build(
+            &self.files,
+            &self.cycle_files,
+            &self.imports,
+            &self.used_by,
+        );
     }
 
+    pub fn search_with_scratch(
+        &self,
+        query: &str,
+        limit: usize,
+        scratch: &mut crate::graph::search::SearchScratch,
+    ) -> Vec<SearchHit> {
+        if self.search_index.len() == self.files.len() {
+            self.search_index
+                .search_with_scratch(&self.files, query, limit, scratch)
+        } else {
+            let tmp = crate::graph::search::SearchIndex::build(
+                &self.files,
+                &self.cycle_files,
+                &self.used_by,
+            );
+            tmp.search_with_scratch(&self.files, query, limit, scratch)
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         if self.search_index.len() == self.files.len() {
             self.search_index.search(&self.files, query, limit)
@@ -380,13 +465,16 @@ impl CodeGraph {
             }
         }
 
+        let Ok(canon_root) = std::fs::canonicalize(&self.root) else {
+            return Vec::new();
+        };
         let mut refs = Vec::new();
         for cid in candidate_ids.into_iter().take(100) {
             let Some(f) = self.files.get(cid) else {
                 continue;
             };
-            let Ok((bytes, _)) = crate::app_paths::read_confined_bytes_capped(
-                &self.root,
+            let Ok((bytes, _)) = crate::app_paths::read_confined_bytes_capped_canon(
+                &canon_root,
                 &f.abs_path,
                 1024 * 1024,
             ) else {
@@ -660,22 +748,26 @@ impl CodeGraph {
     }
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn contains_whole_word(haystack: &str, needle: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.is_empty() || hb.len() < nb.len() {
+    if needle.is_empty() || haystack.len() < needle.len() {
         return false;
     }
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(needle) {
         let abs_pos = start + pos;
-        let left_ok = abs_pos == 0 || !is_ident_byte(hb[abs_pos - 1]);
-        let right_idx = abs_pos + nb.len();
-        let right_ok = right_idx >= hb.len() || !is_ident_byte(hb[right_idx]);
+        let left_ok = haystack[..abs_pos]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_ident_char(ch));
+        let right_idx = abs_pos + needle.len();
+        let right_ok = haystack[right_idx..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !is_ident_char(ch));
         if left_ok && right_ok {
             return true;
         }
@@ -947,6 +1039,10 @@ mod tests {
     #[test]
     fn p2_contains_whole_word_handles_multibyte_utf8_without_panic() {
         assert!(!contains_whole_word("my_đơnHàng_1", "đơnHàng"));
+        assert!(!contains_whole_word("αOrder", "Order"));
+        assert!(!contains_whole_word("Orderβ", "Order"));
+        assert!(!contains_whole_word("biếnOrder", "Order"));
+        assert!(contains_whole_word("—Order—", "Order"));
         assert!(contains_whole_word("my_đơnHàng_1 + đơnHàng()", "đơnHàng"));
         assert!(contains_whole_word("café = 1; // café_old", "café"));
     }

@@ -694,9 +694,12 @@ pub fn prepare_and_persist_body_only_update(
 pub fn is_structural_csharp_change(
     canon_root: &Path,
     rel_path: &str,
-    store: &SqliteIndexStore,
+    previous: Option<&CachedFileRecord>,
 ) -> bool {
     let norm_rel = CodeGraph::normalize_rel(rel_path);
+    if norm_rel == "." {
+        return true;
+    }
     let path = Path::new(&norm_rel);
     let ext_lower = path
         .extension()
@@ -732,7 +735,7 @@ pub fn is_structural_csharp_change(
     for sql_ref in dotnet_meta::extract_sql_proc_literals(&source, &norm_rel) {
         ast.raw_imports.push(sql_ref.target_name);
     }
-    let Ok(Some(previous)) = store.load_file(&norm_rel) else {
+    let Some(previous) = previous else {
         return true;
     };
     previous.language != SupportedLang::CSharp.as_str()
@@ -745,6 +748,7 @@ pub fn is_structural_csharp_change(
         || previous.syntax_error_count != ast.syntax_error_count
 }
 
+#[cfg(test)]
 pub fn try_update_file_without_graph_changes(
     root: &Path,
     rel_path: &str,

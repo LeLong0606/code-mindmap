@@ -1,15 +1,25 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
 import {
   appendCappedTrailEdge,
   appendCappedTrailStep,
+  buildMountedNodeIds,
+  computeEarliestPulseExpiryDelay,
+  filterMountedTrailEdges,
   isCurrentRequestSeq,
+  pruneExpiredPulseState,
   pruneExpiredPulseTs,
   rebalanceAllColumns,
   shouldFetchPreview,
   type RebalanceableNode,
 } from '../src/utils/canvasStateHelpers.ts';
-import type { FileNodeInfo, TrailStep } from '../src/types.ts';
+import type { FlowLogEntry } from '../src/utils/neuralFlowEngine.ts';
+import { RingBuffer, coalesceLiveEventBatch } from '../src/utils/ringBuffer.ts';
+import type { FileNodeInfo, LiveEventWithId, TrailStep } from '../src/types.ts';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
 
 function makeFile(id: number, symbolsCount = 2): FileNodeInfo {
   const symbols = Array.from({ length: symbolsCount }, (_, i) => ({
@@ -176,6 +186,10 @@ test('p4_preview_skipped_when_drawer_closed_outside_flow', () => {
   assert.equal(shouldFetchPreview(false, 'flow'), true);
   assert.equal(shouldFetchPreview(true, 'micro'), true);
   assert.equal(shouldFetchPreview(true, 'flow'), true);
+  assert.equal(shouldFetchPreview(false, 'flow', false), false);
+  assert.equal(shouldFetchPreview(true, 'flow', false), false);
+  assert.equal(shouldFetchPreview(false, 'flow', true), true);
+  assert.equal(shouldFetchPreview(true, 'micro', false), true);
 });
 
 test('p4_stale_preview_and_live_event_seq_discarded', () => {
@@ -188,4 +202,152 @@ test('p4_stale_preview_and_live_event_seq_discarded', () => {
   // Live event workspace sequence check (without preview seq)
   assert.equal(isCurrentRequestSeq(4, 5), false);
   assert.equal(isCurrentRequestSeq(5, 5), true);
+});
+
+test('p4_batched_live_telemetry_processes_burst_in_single_commit_pass', () => {
+  const flowLogsRing = new RingBuffer<FlowLogEntry>(128);
+  const trailRing = new RingBuffer<TrailStep>(50);
+
+  const burst: LiveEventWithId[] = [];
+  const baseTs = 10_000;
+  for (let i = 1; i <= 200; i += 1) {
+    burst.push({
+      fileId: i,
+      event: {
+        relPath: `src/Module${i}.ts`,
+        action: i % 2 === 0 ? 'edit' : 'read',
+        provider: 'claude-code',
+        ts: baseTs + i * 2,
+      },
+    });
+  }
+  // Include a null fileId that must be ignored
+  burst.push({
+    fileId: null,
+    event: {
+      relPath: 'README.md',
+      action: 'read',
+      provider: 'claude-code',
+      ts: baseTs + 500,
+    },
+  });
+
+  const result = coalesceLiveEventBatch({
+    events: burst,
+    flowLogsRing,
+    trailRing,
+    prevLivePulses: {
+      999: { action: 'read', provider: 'old' },
+      998: { action: 'edit', provider: 'recent' },
+    },
+    prevFlowPulseTs: {
+      999: baseTs - 4000, // expired (> 2800ms ago)
+      998: baseTs - 500, // still alive
+    },
+    nextSeq: 1,
+    nowMs: baseTs + 500,
+    pulseTtlMs: 2800,
+  });
+
+  assert.equal(result.flowLogs.length, 128);
+  assert.equal(result.flowLogs[0].fileId, 73);
+  assert.equal(result.flowLogs[127].fileId, 200);
+
+  assert.equal(result.trail.length, 50);
+  assert.equal(result.trail[0].seq, 151);
+  assert.equal(result.trail[49].seq, 200);
+  assert.equal(result.activeTrailIdx, 49);
+  assert.equal(result.nextSeq, 201);
+  assert.equal(result.lastFileId, 200);
+
+  // Expired pulse 999 pruned, recent 998 kept, burst pulses populated
+  assert.equal(result.flowPulseTs[999], undefined);
+  assert.equal(result.livePulses[999], undefined);
+  assert.equal(result.flowPulseTs[998], baseTs - 500);
+  assert.equal(result.livePulses[998]?.action, 'edit');
+  assert.equal(result.livePulses[200]?.action, 'edit');
+  assert.equal(result.flowPulseTs[200], baseTs + 400);
+
+  // Contract checks: virtualized lists & batched telemetry listener
+  for (const rel of [
+    'src/components/HealthAuditDrawer.tsx',
+    'src/components/TelemetryDock.tsx',
+    'src/components/CommandPalette.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.match(src, /import\s+\{[^}]*\buseVirtualizer\b[^}]*\}\s+from\s+['"]@tanstack\/react-virtual['"]/);
+  }
+
+  const hookSrc = fs.readFileSync(path.join(ROOT, 'src/hooks/useLiveTelemetry.ts'), 'utf8');
+  assert.match(hookSrc, /listen[^(]*\(\s*['"]ale-live-event-batch['"]/);
+  assert.match(hookSrc, /RingBuffer/);
+  assert.match(hookSrc, /pulseSweepTimerRef/);
+  assert.match(hookSrc, /fullGraphModeRef/);
+  assert.match(hookSrc, /canvasEpochRef/);
+  assert.match(hookSrc, /buildMountedNodeIds/);
+});
+
+test('p3_mounted_ids_filter_drops_dangling_trail_edges', () => {
+  const existingCols = new Map<number, number>([
+    [10, 0],
+    [20, 1],
+  ]);
+  const addedNodeIds = ['30', '40'];
+  const mountedIds = buildMountedNodeIds(existingCols, addedNodeIds);
+
+  assert.equal(mountedIds.has(10), true);
+  assert.equal(mountedIds.has(20), true);
+  assert.equal(mountedIds.has(30), true);
+  assert.equal(mountedIds.has(40), true);
+  assert.equal(mountedIds.has(99), false);
+
+  const candidateEdges = [
+    { id: 'trail-10-20-1', source: '10', target: '20' },
+    { id: 'trail-20-30-2', source: '20', target: '30' },
+    { id: 'trail-30-99-3', source: '30', target: '99' },
+    { id: 'trail-99-40-4', source: '99', target: '40' },
+  ];
+  const filtered = filterMountedTrailEdges(candidateEdges, mountedIds);
+  assert.deepEqual(
+    filtered.map((e) => e.id),
+    ['trail-10-20-1', 'trail-20-30-2']
+  );
+});
+
+test('p3_coalesced_pulse_sweep_computes_earliest_delay_and_prunes_batch', () => {
+  assert.equal(computeEarliestPulseExpiryDelay({}, 5000, 2800), null);
+
+  const pulseTs = { 1: 1000, 2: 2500, 3: 4000 };
+  // Earliest expiry is file 1 at 1000 + 2800 = 3800; at now=3000 delay is 801ms (+1ms boundary)
+  assert.equal(computeEarliestPulseExpiryDelay(pulseTs, 3000, 2800), 801);
+
+  const pulses = {
+    1: { action: 'read', provider: 'a' },
+    2: { action: 'edit', provider: 'b' },
+    3: { action: 'create', provider: 'c' },
+  };
+
+  // Before any pulse expires, changed=false
+  const noChange = pruneExpiredPulseState(pulses, pulseTs, 3500, 2800);
+  assert.equal(noChange.changed, false);
+  assert.deepEqual(Object.keys(noChange.flowPulseTs), ['1', '2', '3']);
+
+  // At 5500, both 1 (1000) and 2 (2500) are pruned in one single commit
+  const pruned = pruneExpiredPulseState(pulses, pulseTs, 5500, 2800);
+  assert.equal(pruned.changed, true);
+  assert.deepEqual(pruned.flowPulseTs, { 3: 4000 });
+  assert.deepEqual(pruned.livePulses, { 3: { action: 'create', provider: 'c' } });
+});
+
+test('p3_epoch_and_lifecycle_guards_present_in_app_and_telemetry', () => {
+  // trailEpoch / canvasEpoch check via isCurrentRequestSeq
+  assert.equal(isCurrentRequestSeq(1, 1, 4, 5), false);
+  assert.equal(isCurrentRequestSeq(1, 1, 5, 5), true);
+
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /inFlightPreviewFileIdRef/);
+  assert.match(appSrc, /flowSnapshotSeqRef/);
+  assert.match(appSrc, /focusRelPathRef/);
+  assert.match(appSrc, /canvasEpochRef/);
+  assert.match(appSrc, /let disposed = false/);
 });

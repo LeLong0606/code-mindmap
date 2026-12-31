@@ -208,6 +208,23 @@ export type FullGraphPayload = {
   cycleGroups: number[][];
 };
 
+export type FlowModuleLoadItem = {
+  folder: string;
+  fileCount: number;
+  couplingRatio: number;
+  cycleCount: number;
+  godCount: number;
+  statusColor: string;
+};
+
+export type FlowSnapshotPayload = FullGraphPayload & {
+  totalFiles: number;
+  totalEdges: number;
+  truncated: boolean;
+  totalCycleGroups?: number;
+  moduleLoads?: FlowModuleLoadItem[];
+};
+
 export type SymbolRefPayload = {
   fileId: number;
   relPath: string;

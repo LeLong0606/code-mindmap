@@ -83,6 +83,18 @@ export function computeDsmViewportWindow(params: DsmViewportParams): DsmViewport
   };
 }
 
+export function packDsmCellKey(row: number, col: number, dim: number): number {
+  return row * dim + col;
+}
+
+export function isDsmCellVisible(
+  cell: { row: number; col: number },
+  win: DsmViewportWindow
+): boolean {
+  if (win.r1 < win.r0 || win.c1 < win.c0) return false;
+  return cell.row >= win.r0 && cell.row <= win.r1 && cell.col >= win.c0 && cell.col <= win.c1;
+}
+
 export function filterVisibleDsmCells<T extends { row: number; col: number }>(
   cells: readonly T[],
   win: DsmViewportWindow
@@ -90,7 +102,7 @@ export function filterVisibleDsmCells<T extends { row: number; col: number }>(
   if (win.r1 < win.r0 || win.c1 < win.c0) return [];
   const visible: T[] = [];
   for (const cell of cells) {
-    if (cell.row >= win.r0 && cell.row <= win.r1 && cell.col >= win.c0 && cell.col <= win.c1) {
+    if (isDsmCellVisible(cell, win)) {
       visible.push(cell);
     }
   }

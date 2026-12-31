@@ -10,7 +10,15 @@ import {
   shouldFetchFlowImpact,
   shouldFetchFlowPreview,
 } from '../src/utils/neuralFlowEngine.ts';
-import type { FileNodeInfo, ImpactPayload, LiveEventWithId, WorkspaceHealthPayload } from '../src/types.ts';
+import type {
+  FileNodeInfo,
+  FlowSnapshotPayload,
+  ImpactPayload,
+  LiveEventWithId,
+  WorkspaceHealthPayload,
+} from '../src/types.ts';
+import { computeModuleLoads } from '../src/utils/neuralFlowEngine.ts';
+import { shouldFetchPreview } from '../src/utils/canvasStateHelpers.ts';
 
 function makeFile(id: number, relPath: string, deg = 1): FileNodeInfo {
   return {
@@ -110,4 +118,68 @@ test('p2_telemetry_dock_forwards_workspace_key_and_flow_preview_checks_dock', ()
 
   const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.ok(appSrc.includes('<TelemetryDock') && appSrc.includes('workspaceKey={workspace.root}'));
+  assert.ok(appSrc.includes('get_flow_snapshot_cmd') && appSrc.includes('lastMissingSnapshotFocusRef'));
+
+  const paletteSrc = readFileSync(new URL('../src/components/CommandPalette.tsx', import.meta.url), 'utf8');
+  assert.ok(paletteSrc.includes('scrollTop = 0'));
+});
+
+test('p3_flow_snapshot_prefers_backend_module_loads_and_gates_dock_preview', () => {
+  const payloadWithBackendStats: FlowSnapshotPayload = {
+    nodes: [makeFile(1, 'Services/Order.cs', 3), makeFile(2, 'UI/Form.cs', 1)],
+    edges: [{ fromFile: 2, toFile: 1 }],
+    totalSymbols: 10,
+    cycleGroups: [[1, 2]],
+    totalFiles: 500,
+    totalEdges: 900,
+    truncated: true,
+    totalCycleGroups: 7,
+    moduleLoads: [
+      {
+        folder: 'Services',
+        fileCount: 25,
+        couplingRatio: 0.9,
+        cycleCount: 3,
+        godCount: 1,
+        statusColor: '#F87171',
+      },
+    ],
+  };
+
+  const resolvedLoads =
+    payloadWithBackendStats.moduleLoads ??
+    computeModuleLoads(payloadWithBackendStats.nodes, payloadWithBackendStats.cycleGroups, 9);
+  const resolvedCycleCount =
+    payloadWithBackendStats.totalCycleGroups ?? payloadWithBackendStats.cycleGroups.length;
+
+  assert.equal(resolvedLoads.length, 1);
+  assert.equal(resolvedLoads[0].folder, 'Services');
+  assert.equal(resolvedCycleCount, 7);
+
+  const fallbackPayload: FlowSnapshotPayload = {
+    nodes: payloadWithBackendStats.nodes,
+    edges: payloadWithBackendStats.edges,
+    totalSymbols: 10,
+    cycleGroups: [[1, 2]],
+    totalFiles: 2,
+    totalEdges: 1,
+    truncated: false,
+  };
+  assert.equal(
+    fallbackPayload.totalCycleGroups ?? fallbackPayload.cycleGroups.length,
+    1
+  );
+  assert.equal(
+    (fallbackPayload.moduleLoads ?? computeModuleLoads(fallbackPayload.nodes, fallbackPayload.cycleGroups, 9)).length,
+    2
+  );
+
+  // Flow dock gating via shouldFetchPreview
+  assert.equal(shouldFetchPreview(true, 'flow', false), false);
+  assert.equal(shouldFetchPreview(false, 'flow', true), true);
+
+  const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(appSrc.includes('flowGraphData.moduleLoads ??'));
+  assert.ok(appSrc.includes('flowGraphData.totalCycleGroups ?? flowGraphData.cycleGroups.length'));
+  assert.ok(appSrc.includes('lastMissingSnapshotFocusRef.current = null'));
 });

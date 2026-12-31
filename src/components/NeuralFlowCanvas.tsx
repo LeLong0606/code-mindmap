@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  collectVisibleNodeIndices,
   computeAdaptiveGridStep,
-  computeVisibleNodeIds,
   computeZoomAtCursor,
-  formatNodeCardDisplay,
+  screenToWorldInto,
   shouldAutoFitFlowCamera,
   shouldInitialViewportRefit,
   shouldRunAnimationLoop,
@@ -15,7 +15,6 @@ import {
   buildActiveSignals,
   clampCanvasDpr,
   computeFitCamera,
-  screenToWorld,
   stepCameraSpring,
   type ActiveEdgeHighlight,
   type CameraState,
@@ -26,7 +25,7 @@ import {
 } from '../utils/neuralFlowEngine.ts';
 import {
   FLOW_ROLE_PALETTES,
-  evalCubicBezier,
+  evalCubicBezierInto,
   hitTestFlowNode,
   type FlowLayoutEdge,
   type FlowLayoutGraph,
@@ -47,6 +46,8 @@ export type NeuralFlowCanvasProps = {
   onFocusFile: (fileId: number) => void;
   onDrillDownToMicro?: (fileId: number) => void;
 };
+
+const EMPTY_LIVE_PULSES: ReadonlyMap<number, LivePulseEntry> = new Map<number, LivePulseEntry>();
 
 const PHASE_WATERMARK: Record<FlowMode, { code: string; title: string; sub: string; color: string }> = {
   overview: {
@@ -105,39 +106,49 @@ export function NeuralFlowCanvas({
 
   const fittedWorkspaceKeyRef = useRef<string | null>(null);
   const lastFitNonceRef = useRef<number>(0);
+  const lastAutoPannedFocusIdRef = useRef<number | null>(null);
 
   const particlesRef = useRef<CometParticle[]>([]);
   const edgeHighlightsRef = useRef<Map<string, ActiveEdgeHighlight>>(new Map());
   const activeNodeIdsRef = useRef<Set<number>>(new Set());
 
-  const cachedLayoutRef = useRef<FlowLayoutGraph | null>(null);
-  const edgeByIdRef = useRef<Map<string, FlowLayoutEdge>>(new Map());
-  const spineYRangeRef = useRef<{ minPortY: number; maxPortY: number } | null>(null);
-
-  if (cachedLayoutRef.current !== layout) {
-    cachedLayoutRef.current = layout;
+  const edgeById = useMemo(() => {
     const edgeMap = new Map<string, FlowLayoutEdge>();
     for (const edge of layout.edges) {
       edgeMap.set(edge.id, edge);
     }
-    edgeByIdRef.current = edgeMap;
-    if (layout.spinePortYs.length > 0) {
-      let minY = Infinity;
-      let maxY = -Infinity;
-      for (let i = 0; i < layout.spinePortYs.length; i += 1) {
-        const py = layout.spinePortYs[i];
-        if (py < minY) minY = py;
-        if (py > maxY) maxY = py;
-      }
-      spineYRangeRef.current = { minPortY: minY - 24, maxPortY: maxY + 24 };
-    } else {
-      spineYRangeRef.current = null;
+    return edgeMap;
+  }, [layout]);
+
+  const spineYRange = useMemo(() => {
+    if (layout.spinePortYs.length === 0) {
+      return null;
     }
-  }
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < layout.spinePortYs.length; i += 1) {
+      const py = layout.spinePortYs[i];
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    return { minPortY: minY - 24, maxPortY: maxY + 24 };
+  }, [layout]);
+
+  const edgeByIdRef = useRef<Map<string, FlowLayoutEdge>>(edgeById);
+  const spineYRangeRef = useRef<{ minPortY: number; maxPortY: number } | null>(spineYRange);
 
   const hoveredIdRef = useRef<number | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const tooltipPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const visibleIndicesRef = useRef<number[]>([]);
+  const scratchTlRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const scratchBrRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const scratchPtRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const gridPatternCacheRef = useRef<{
+    step: number;
+    tile: HTMLCanvasElement | null;
+    pattern: CanvasPattern | null;
+  }>({ step: 0, tile: null, pattern: null });
   const pointerDragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -151,17 +162,31 @@ export function NeuralFlowCanvas({
   const lastFrameTsRef = useRef<number>(0);
   const wakeLoopRef = useRef<() => void>(() => {});
   const layoutRef = useRef(layout);
-  layoutRef.current = layout;
   const modeRef = useRef(mode);
-  modeRef.current = mode;
   const motionPausedRef = useRef(motionPaused);
-  motionPausedRef.current = motionPaused;
   const focusIdRef = useRef(focusFileId);
-  focusIdRef.current = focusFileId;
   const livePulsesRef = useRef(livePulses);
-  livePulsesRef.current = livePulses;
 
   const [hoveredNode, setHoveredNode] = useState<FlowLayoutNode | null>(null);
+
+  useEffect(() => {
+    edgeByIdRef.current = edgeById;
+    spineYRangeRef.current = spineYRange;
+    layoutRef.current = layout;
+  }, [edgeById, layout, spineYRange]);
+
+  useEffect(() => {
+    modeRef.current = mode;
+    motionPausedRef.current = motionPaused;
+    focusIdRef.current = focusFileId;
+  }, [focusFileId, mode, motionPaused]);
+
+  useEffect(() => {
+    livePulsesRef.current = livePulses;
+    if (livePulses.size > 0) {
+      wakeLoopRef.current();
+    }
+  }, [livePulses]);
 
   // Resume animation immediately when the user unpauses Flow motion
   useEffect(() => {
@@ -170,7 +195,9 @@ export function NeuralFlowCanvas({
     }
   }, [motionPaused]);
 
-  // Re-seed signals whenever graph, mode, focus, impact, or live pulses change
+  const signalLivePulses = mode === 'live' ? livePulses : EMPTY_LIVE_PULSES;
+
+  // Re-seed signals whenever graph, mode, focus, impact, or (in live mode) live pulses change
   useEffect(() => {
     const { edgeHighlights, seedParticles, activeNodeIds } = buildActiveSignals({
       mode,
@@ -178,14 +205,14 @@ export function NeuralFlowCanvas({
       focusFileId,
       impactPayload,
       cycleGroups,
-      livePulses,
+      livePulses: signalLivePulses,
       nowMs: Date.now(),
     });
     edgeHighlightsRef.current = edgeHighlights;
     particlesRef.current = seedParticles;
     activeNodeIdsRef.current = activeNodeIds;
     wakeLoopRef.current();
-  }, [cycleGroups, focusFileId, impactPayload, layout, livePulses, mode]);
+  }, [cycleGroups, focusFileId, impactPayload, layout, mode, signalLivePulses]);
 
   // Fit view only on initial workspace/graph mount or explicit Fit button requests
   useEffect(() => {
@@ -208,6 +235,7 @@ export function NeuralFlowCanvas({
     lastFitNonceRef.current = fitRequestNonce;
     if (isWorkspaceReset) {
       userMovedCameraRef.current = false;
+      lastAutoPannedFocusIdRef.current = null;
     }
     if (isWorkspaceReset || fitRequestNonce === 0) {
       cameraRef.current = fit;
@@ -219,11 +247,18 @@ export function NeuralFlowCanvas({
     wakeLoopRef.current();
   }, [fitRequestNonce, layout, workspaceKey]);
 
-  // Smooth spring pan when focus node moves off-screen
+  // Smooth spring pan only when focusFileId changes and the focused node is off-screen
   useEffect(() => {
-    if (focusFileId === null) return;
+    if (focusFileId === null) {
+      lastAutoPannedFocusIdRef.current = null;
+      return;
+    }
+    if (lastAutoPannedFocusIdRef.current === focusFileId) {
+      return;
+    }
     const node = layout.nodeById.get(focusFileId);
     if (!node) return;
+    lastAutoPannedFocusIdRef.current = focusFileId;
     const { width, height } = viewportRef.current;
     const cam = cameraRef.current;
     const halfW = width / (2 * cam.zoom);
@@ -249,6 +284,7 @@ export function NeuralFlowCanvas({
     if (!container || !canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    gridPatternCacheRef.current.pattern = null;
 
     const motionQuery =
       typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -332,26 +368,43 @@ export function NeuralFlowCanvas({
       ctx.fillStyle = '#0B0D12';
       ctx.fillRect(0, 0, cssW, cssH);
 
-      // Subtle adaptive coordinate dot grid in world space (bounded draw count)
+      // Subtle adaptive coordinate dot grid in world space (cached CanvasPattern single fillRect)
       if (cam.zoom >= 0.32) {
         const gridStep = computeAdaptiveGridStep(cam.zoom, cssW, cssH);
-        const topLeftWorld = screenToWorld(0, 0, cam, cssW, cssH);
-        const botRightWorld = screenToWorld(cssW, cssH, cam, cssW, cssH);
-        ctx.save();
-        ctx.translate(cssW / 2, cssH / 2);
-        ctx.scale(cam.zoom, cam.zoom);
-        ctx.translate(-cam.x, -cam.y);
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.12)';
-        const startX = Math.floor(topLeftWorld.x / gridStep) * gridStep;
-        const endX = Math.ceil(botRightWorld.x / gridStep) * gridStep;
-        const startY = Math.floor(topLeftWorld.y / gridStep) * gridStep;
-        const endY = Math.ceil(botRightWorld.y / gridStep) * gridStep;
-        for (let gx = startX; gx <= endX; gx += gridStep) {
-          for (let gy = startY; gy <= endY; gy += gridStep) {
-            ctx.fillRect(gx, gy, 1.5, 1.5);
+        const tl = scratchTlRef.current;
+        const br = scratchBrRef.current;
+        screenToWorldInto(0, 0, cam, cssW, cssH, tl);
+        screenToWorldInto(cssW, cssH, cam, cssW, cssH, br);
+
+        const cache = gridPatternCacheRef.current;
+        if (cache.step !== gridStep || !cache.pattern) {
+          const tile = cache.tile ?? document.createElement('canvas');
+          tile.width = gridStep;
+          tile.height = gridStep;
+          const tctx = tile.getContext('2d');
+          if (tctx) {
+            tctx.clearRect(0, 0, gridStep, gridStep);
+            tctx.fillStyle = 'rgba(148, 163, 184, 0.12)';
+            tctx.fillRect(0, 0, 1.5, 1.5);
+            cache.tile = tile;
+            cache.pattern = ctx.createPattern(tile, 'repeat');
+            cache.step = gridStep;
           }
         }
-        ctx.restore();
+
+        if (cache.pattern) {
+          ctx.save();
+          ctx.translate(cssW / 2, cssH / 2);
+          ctx.scale(cam.zoom, cam.zoom);
+          ctx.translate(-cam.x, -cam.y);
+          ctx.fillStyle = cache.pattern;
+          const startX = Math.floor(tl.x / gridStep) * gridStep;
+          const endX = Math.ceil(br.x / gridStep) * gridStep;
+          const startY = Math.floor(tl.y / gridStep) * gridStep;
+          const endY = Math.ceil(br.y / gridStep) * gridStep;
+          ctx.fillRect(startX, startY, endX - startX + gridStep, endY - startY + gridStep);
+          ctx.restore();
+        }
       }
 
       // World transform for scene rendering
@@ -416,7 +469,9 @@ export function NeuralFlowCanvas({
       // Animated comet particles (layered alpha circles, zero shadowBlur for 60 FPS)
       if (!reducedMotion && particlesRef.current.length > 0) {
         const edgeById = edgeByIdRef.current;
-        for (const p of particlesRef.current) {
+        const pt = scratchPtRef.current;
+        for (let i = 0; i < particlesRef.current.length; i += 1) {
+          const p = particlesRef.current[i];
           if (p.delaySec > 0) continue;
           const edge = edgeById.get(p.edgeId);
           if (!edge) continue;
@@ -425,7 +480,7 @@ export function NeuralFlowCanvas({
           for (let s = 3; s >= 1; s -= 1) {
             const tailT = p.t - (p.length * s) / 4;
             if (tailT < 0) continue;
-            const pt = evalCubicBezier(edge.p0, edge.cp1, edge.cp2, edge.p1, tailT);
+            evalCubicBezierInto(edge.p0, edge.cp1, edge.cp2, edge.p1, tailT, pt);
             ctx.globalAlpha = (0.35 * (4 - s)) / 4;
             ctx.fillStyle = p.color;
             ctx.beginPath();
@@ -434,32 +489,41 @@ export function NeuralFlowCanvas({
           }
 
           // Comet head outer halo + bright core
-          const head = evalCubicBezier(edge.p0, edge.cp1, edge.cp2, edge.p1, p.t);
+          evalCubicBezierInto(edge.p0, edge.cp1, edge.cp2, edge.p1, p.t, pt);
           ctx.globalAlpha = 0.28;
           ctx.fillStyle = p.color;
           ctx.beginPath();
-          ctx.arc(head.x, head.y, 6.5, 0, Math.PI * 2);
+          ctx.arc(pt.x, pt.y, 6.5, 0, Math.PI * 2);
           ctx.fill();
 
           ctx.globalAlpha = 0.95;
           ctx.fillStyle = '#FFFFFF';
           ctx.beginPath();
-          ctx.arc(head.x, head.y, 2.4, 0, Math.PI * 2);
+          ctx.arc(pt.x, pt.y, 2.4, 0, Math.PI * 2);
           ctx.fill();
         }
       }
       ctx.restore();
 
       // 5. Viewport-culled Compact Telemetry Node Cards
-      const visibleIds = computeVisibleNodeIds(curLayout.nodes, cam, cssW, cssH, 48);
-      for (const node of curLayout.nodes) {
-        if (!visibleIds.has(node.id)) continue;
+      const visibleIndices = visibleIndicesRef.current;
+      const visibleCount = collectVisibleNodeIndices(
+        curLayout.nodes,
+        cam,
+        cssW,
+        cssH,
+        visibleIndices,
+        48
+      );
+      for (let i = 0; i < visibleCount; i += 1) {
+        const node = curLayout.nodes[visibleIndices[i]];
         const pal = FLOW_ROLE_PALETTES[node.role];
         const isFocused = node.id === curFocusId;
         const isHovered = node.id === hoveredId;
         const isHighlighted = activeIds.has(node.id);
         const pulse = livePulsesRef.current.get(node.id);
-        const hasFreshPulse = pulse !== undefined && nowMs - pulse.ts <= LIVE_PULSE_TTL_MS;
+        const pulseAge = pulse !== undefined ? nowMs - pulse.ts : -1;
+        const hasFreshPulse = pulseAge >= 0 && pulseAge <= LIVE_PULSE_TTL_MS;
 
         // Card container
         ctx.globalAlpha = !isHighlighted && activeIds.size > 2 && modeRef.current !== 'overview' ? 0.55 : 1;
@@ -484,27 +548,22 @@ export function NeuralFlowCanvas({
         ctx.roundRect(node.x, node.y, node.width, 20, [6, 6, 0, 0]);
         ctx.fill();
 
-        const { shortTitle, badges } = formatNodeCardDisplay(
-          node.file,
-          node.isCycle,
-          node.isSpineHub
-        );
         ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillStyle = '#F8FAFC';
         ctx.textAlign = 'left';
-        ctx.fillText(shortTitle, node.x + 8, node.y + 13.5);
+        ctx.fillText(node.shortTitle, node.x + 8, node.y + 13.5);
 
-        if (badges.length > 0) {
-          const badge = badges[0];
+        if (node.badgeLabel !== null && node.badgeColor !== null) {
           ctx.font = '700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.textAlign = 'right';
-          ctx.fillStyle = badge === 'CYCLE' ? '#FECACA' : badge === 'GOD' ? '#FEF08A' : '#CCFBF1';
-          ctx.fillText(badge, node.x + node.width - 8, node.y + 13);
+          ctx.fillStyle = node.badgeColor;
+          ctx.fillText(node.badgeLabel, node.x + node.width - 8, node.y + 13);
         }
 
         // Sub-rows with mini meter bars
         ctx.textAlign = 'left';
-        node.subRows.forEach((row, rIdx) => {
+        for (let rIdx = 0; rIdx < node.subRows.length; rIdx += 1) {
+          const row = node.subRows[rIdx];
           const ry = node.y + 32 + rIdx * 16;
           ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.fillStyle = '#94A3B8';
@@ -521,7 +580,7 @@ export function NeuralFlowCanvas({
           ctx.fillStyle = '#E2E8F0';
           ctx.fillText(row.valueText, node.x + node.width - 8, ry);
           ctx.textAlign = 'left';
-        });
+        }
 
         // Glowing Input & Output Port Dots
         ctx.fillStyle = pal.accentHex;
@@ -543,7 +602,8 @@ export function NeuralFlowCanvas({
       const nowMs = Date.now();
       let activeLiveCount = 0;
       for (const p of livePulsesRef.current.values()) {
-        if (nowMs - p.ts <= LIVE_PULSE_TTL_MS) {
+        const age = nowMs - p.ts;
+        if (age >= 0 && age <= LIVE_PULSE_TTL_MS) {
           activeLiveCount += 1;
         }
       }
@@ -624,6 +684,13 @@ export function NeuralFlowCanvas({
           const sx = ev.clientX - rect.left;
           const sy = ev.clientY - rect.top;
 
+          if (pointerDragRef.current.active && (ev.buttons & 1) === 0) {
+            pointerDragRef.current.active = false;
+            if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+              ev.currentTarget.releasePointerCapture(ev.pointerId);
+            }
+          }
+
           if (pointerDragRef.current.active) {
             const dx = ev.clientX - pointerDragRef.current.startX;
             const dy = ev.clientY - pointerDragRef.current.startY;
@@ -644,14 +711,19 @@ export function NeuralFlowCanvas({
             return;
           }
 
-          const world = screenToWorld(
+          screenToWorldInto(
             sx,
             sy,
             cameraRef.current,
             rect.width,
-            rect.height
+            rect.height,
+            scratchPtRef.current
           );
-          const hit = hitTestFlowNode(world.x, world.y, layout.nodes);
+          const hit = hitTestFlowNode(
+            scratchPtRef.current.x,
+            scratchPtRef.current.y,
+            layout.nodes
+          );
           const nextId = hit ? hit.id : null;
 
           const clampedX = Math.min(sx + 14, Math.max(0, viewportRef.current.width - 240));
@@ -677,11 +749,22 @@ export function NeuralFlowCanvas({
             const rect = ev.currentTarget.getBoundingClientRect();
             const sx = ev.clientX - rect.left;
             const sy = ev.clientY - rect.top;
-            const world = screenToWorld(sx, sy, cameraRef.current, rect.width, rect.height);
-            const hit = hitTestFlowNode(world.x, world.y, layout.nodes);
+            screenToWorldInto(sx, sy, cameraRef.current, rect.width, rect.height, scratchPtRef.current);
+            const hit = hitTestFlowNode(
+              scratchPtRef.current.x,
+              scratchPtRef.current.y,
+              layout.nodes
+            );
             if (hit) {
               onFocusFile(hit.id);
             }
+          }
+        }}
+        onPointerCancel={(ev) => {
+          pointerDragRef.current.active = false;
+          pointerDragRef.current.moved = false;
+          if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+            ev.currentTarget.releasePointerCapture(ev.pointerId);
           }
         }}
         onPointerLeave={() => {
@@ -696,11 +779,16 @@ export function NeuralFlowCanvas({
           const rect = ev.currentTarget.getBoundingClientRect();
           const sx = ev.clientX - rect.left;
           const sy = ev.clientY - rect.top;
-          const world = screenToWorld(sx, sy, cameraRef.current, rect.width, rect.height);
-          const hit = hitTestFlowNode(world.x, world.y, layout.nodes);
+          screenToWorldInto(sx, sy, cameraRef.current, rect.width, rect.height, scratchPtRef.current);
+          const hit = hitTestFlowNode(
+            scratchPtRef.current.x,
+            scratchPtRef.current.y,
+            layout.nodes
+          );
           if (hit) onDrillDownToMicro(hit.id);
         }}
         onWheel={(ev) => {
+          if (ev.deltaY === 0) return;
           const rect = ev.currentTarget.getBoundingClientRect();
           const sx = ev.clientX - rect.left;
           const sy = ev.clientY - rect.top;

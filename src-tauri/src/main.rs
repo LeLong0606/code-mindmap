@@ -12,8 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{bounded, unbounded, RecvTimeoutError, Sender};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
@@ -22,11 +23,11 @@ use bridge::{
 };
 use graph::{
     build_cluster_graph, build_cluster_topology, compute_dsm_matrix, compute_layered_layout,
-    encode_binary_graph, flatten_workspace_tree, model::WorkspaceHealthPayload,
-    ClusterGraphPayload, CodeGraph, DsmMatrixPayload, FileId, FileNode, SymbolNode,
-    WorkspaceTreeRow,
+    encode_binary_graph, model::WorkspaceHealthPayload, to_file_payload, ClusterGraphPayload,
+    CodeGraph, DsmMatrixPayload, FileId, FileNodePayload, FlowSnapshotPayload,
+    ImpactEdgePayload, LiveEventRingBuffer, SymbolPayload, ViewWorkerHandle, WorkspaceTreeRow,
 };
-use storage::sqlite::SqliteIndexStore;
+use storage::sqlite::{CachedFileRecord, SqliteIndexStore};
 use indexer::roslyn::{
     find_dotnet_target, load_roslyn_cache, merge_roslyn_edges, roslyn_cache_key,
     roslyn_cache_key_from_pairs, run_roslyn_sidecar_with_cancel, save_roslyn_cache,
@@ -36,56 +37,6 @@ use indexer::watcher::{start_workspace_watcher, WorkspaceWatcher};
 use indexer::{
     is_structural_csharp_change, prepare_body_only_update, FileUpdateSnapshot, IndexProgress,
 };
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SymbolPayload {
-    name: String,
-    kind: String,
-    line_start: usize,
-    line_end: usize,
-}
-
-impl From<&SymbolNode> for SymbolPayload {
-    fn from(s: &SymbolNode) -> Self {
-        Self {
-            name: s.name.clone(),
-            kind: s.kind.label().to_string(),
-            line_start: s.line_start,
-            line_end: s.line_end,
-        }
-    }
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FileNodePayload {
-    id: FileId,
-    rel_path: String,
-    language: String,
-    symbols: Vec<SymbolPayload>,
-    import_count: usize,
-    used_by_count: usize,
-    is_god_file: bool,
-    syntax_error_count: usize,
-    has_designer_merged: bool,
-}
-
-fn to_file_payload(g: &CodeGraph, f: &FileNode) -> FileNodePayload {
-    let import_count = g.imports.get(&f.id).map_or(0, |v| v.len());
-    let used_by_count = g.used_by.get(&f.id).map_or(0, |v| v.len());
-    FileNodePayload {
-        id: f.id,
-        rel_path: f.rel_path.clone(),
-        language: f.language.clone(),
-        symbols: f.symbols.iter().take(12).map(SymbolPayload::from).collect(),
-        import_count,
-        used_by_count,
-        is_god_file: f.is_god_file,
-        syntax_error_count: f.syntax_error_count,
-        has_designer_merged: f.has_designer_merged,
-    }
-}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,14 +111,6 @@ struct FolderCountPayload {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ImpactEdgePayload {
-    from_file: FileId,
-    to_file: FileId,
-    symbol_hint: Option<String>,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ImpactPayload {
     target: FileNodePayload,
     nodes: Vec<ImpactNodePayload>,
@@ -203,16 +146,19 @@ struct SymbolRefPayload {
 
 struct AppState {
     graph: Arc<RwLock<CodeGraph>>,
-    recent_folders: Mutex<Vec<String>>,
+    recent_folders: Arc<Mutex<Vec<String>>>,
     bridge_path_tx: Sender<PathBuf>,
-    bridge_meta_path: Mutex<String>,
-    bridge_status: Mutex<BridgeStatusPayload>,
+    bridge_meta_path: Arc<Mutex<String>>,
+    bridge_status: Arc<Mutex<BridgeStatusPayload>>,
     workspace_gen: Arc<AtomicU64>,
-    workspace_publish_lock: Mutex<()>,
+    open_attempt_gen: Arc<AtomicU64>,
+    workspace_publish_lock: Arc<Mutex<()>>,
     indexer_lock: Arc<Mutex<()>>,
-    active_root: Mutex<Option<PathBuf>>,
-    watcher: Mutex<Option<WorkspaceWatcher>>,
+    active_root: Arc<Mutex<Option<PathBuf>>>,
+    watcher: Arc<Mutex<Option<WorkspaceWatcher>>>,
     sqlite_cache: Arc<Mutex<Option<(PathBuf, SqliteIndexStore)>>>,
+    roslyn_running_gen: Arc<AtomicU64>,
+    view_worker: ViewWorkerHandle,
 }
 
 fn handle_workspace_fs_events(
@@ -229,41 +175,28 @@ fn handle_workspace_fs_events(
         return;
     }
     if generation.load(Ordering::SeqCst) != current_gen {
-        let active_root = app
-            .state::<AppState>()
-            .active_root
-            .lock()
-            .ok()
-            .and_then(|root| root.clone());
-        if active_root.as_deref() == Some(update_root) {
-            let mut seen_paths = HashSet::new();
-            for event in events.into_iter().rev() {
-                if seen_paths.insert(event.rel_path.clone()) {
-                    let _ = app.emit(
-                        "workspace-reindex-required",
-                        WorkspaceReindexRequiredPayload {
-                            root: event_root.to_string(),
-                            changed_path: event.rel_path,
-                        },
-                    );
-                }
-            }
-        }
         return;
     }
 
-    for event in &events {
-        let file_id = graph
-            .read()
-            .ok()
-            .and_then(|g| g.file_by_rel_path(&event.rel_path));
-        let _ = app.emit(
-            "ale-live-event",
-            LiveEventWithId {
-                file_id,
-                event: event.clone(),
-            },
-        );
+    {
+        let batch_to_emit: Vec<LiveEventWithId> = {
+            let guard = graph.read().ok();
+            events
+                .iter()
+                .map(|event| {
+                    let file_id = guard
+                        .as_ref()
+                        .and_then(|g| g.file_by_rel_path(&event.rel_path));
+                    LiveEventWithId {
+                        file_id,
+                        event: event.clone(),
+                    }
+                })
+                .collect()
+        };
+        for chunk in batch_to_emit.chunks(256) {
+            let _ = app.emit("ale-live-event-batch", chunk);
+        }
     }
 
     let mut seen_paths = HashSet::new();
@@ -419,39 +352,97 @@ fn save_recent_folder(root: &Path, list: &mut Vec<String>) {
 }
 
 #[tauri::command]
-fn pick_folder() -> Option<String> {
-    rfd::FileDialog::new()
-        .pick_folder()
-        .map(|p| p.to_string_lossy().into_owned())
+async fn pick_folder(app: tauri::AppHandle) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if app
+            .run_on_main_thread(move || {
+                let picked = rfd::FileDialog::new()
+                    .pick_folder()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let _ = tx.send(picked);
+            })
+            .is_err()
+        {
+            return None;
+        }
+        return tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+            .await
+            .ok()
+            .flatten();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        rfd::AsyncFileDialog::new()
+            .pick_folder()
+            .await
+            .map(|handle| handle.path().to_string_lossy().into_owned())
+    }
 }
 
 #[tauri::command]
-fn save_markdown_cmd(default_name: String, content: String) -> Result<Option<String>, String> {
+async fn save_markdown_cmd(
+    app: tauri::AppHandle,
+    default_name: String,
+    content: String,
+) -> Result<Option<String>, String> {
     const MAX_MARKDOWN_EXPORT_BYTES: usize = 16 * 1024 * 1024;
     if content.len() > MAX_MARKDOWN_EXPORT_BYTES {
         return Err("Export content exceeds 16 MB safety limit".to_string());
     }
-    let picked = rfd::FileDialog::new()
-        .set_file_name(&default_name)
-        .add_filter("Markdown", &["md"])
-        .save_file();
-    match picked {
+    #[cfg(target_os = "macos")]
+    let picked_path: Option<PathBuf> = {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let name_clone = default_name.clone();
+        app.run_on_main_thread(move || {
+            let picked = rfd::FileDialog::new()
+                .set_file_name(&name_clone)
+                .add_filter("Markdown", &["md"])
+                .save_file();
+            let _ = tx.send(picked);
+        })
+        .map_err(|e| format!("failed to dispatch save dialog to main thread: {e}"))?;
+        tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+            .await
+            .map_err(|e| format!("save dialog task failed: {e}"))?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let picked_path: Option<PathBuf> = {
+        let _ = app;
+        rfd::AsyncFileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Markdown", &["md"])
+            .save_file()
+            .await
+            .map(|handle| handle.path().to_path_buf())
+    };
+    match picked_path {
         Some(path) => {
-            std::fs::write(&path, content)
-                .map_err(|e| format!("Failed to write file: {}", e))?;
-            Ok(Some(path.to_string_lossy().to_string()))
+            tauri::async_runtime::spawn_blocking(move || {
+                std::fs::write(&path, content)
+                    .map_err(|e| format!("Failed to write file: {e}"))?;
+                Ok(Some(path.to_string_lossy().into_owned()))
+            })
+            .await
+            .map_err(|e| format!("save markdown task failed: {e}"))?
         }
         None => Ok(None),
     }
 }
 
 #[tauri::command]
-fn get_recent_folders(state: State<AppState>) -> Vec<String> {
-    state
-        .recent_folders
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+async fn get_recent_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let recent_folders = Arc::clone(&state.recent_folders);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(recent_folders
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default())
+    })
+    .await
+    .map_err(|e| format!("recent folders task failed: {e}"))?
 }
 
 #[derive(Clone, Serialize)]
@@ -558,245 +549,392 @@ async fn refresh_workspace_cmd(
     index_workspace_impl(path, changed_paths, app, state).await
 }
 
+fn claim_open_attempt(
+    requested_root: &Path,
+    open_attempt_gen: &AtomicU64,
+) -> Result<u64, String> {
+    if !requested_root.is_dir() {
+        return Err(format!(
+            "Workspace path is not a directory: {}",
+            requested_root.display()
+        ));
+    }
+    Ok(open_attempt_gen.fetch_add(1, Ordering::SeqCst) + 1)
+}
+
+fn publish_workspace_generation(
+    workspace_gen: &AtomicU64,
+    active_root: &Mutex<Option<PathBuf>>,
+    published_watcher_gen: &AtomicU64,
+    requested_root: &Path,
+) -> Result<u64, String> {
+    let mut active_guard = active_root
+        .lock()
+        .map_err(|_| "active root lock poisoned".to_string())?;
+    let current_gen = workspace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    published_watcher_gen.store(current_gen, Ordering::SeqCst);
+    *active_guard = Some(requested_root.to_path_buf());
+    Ok(current_gen)
+}
+
+fn try_claim_roslyn_run(roslyn_running_gen: &AtomicU64, current_gen: u64) -> bool {
+    roslyn_running_gen
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |running| {
+            if running == current_gen {
+                None
+            } else {
+                Some(current_gen)
+            }
+        })
+        .is_ok()
+}
+
+struct RoslynRunGuard {
+    running_gen: Arc<AtomicU64>,
+    gen_id: u64,
+}
+
+impl Drop for RoslynRunGuard {
+    fn drop(&mut self) {
+        let _ = self.running_gen.compare_exchange(
+            self.gen_id,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+fn compute_force_roslyn_refresh(
+    requested_root: &Path,
+    changed_paths: &[String],
+    sqlite_cache: &Arc<Mutex<Option<(PathBuf, SqliteIndexStore)>>>,
+) -> bool {
+    if changed_paths.is_empty() {
+        return false;
+    }
+    if changed_paths.iter().any(|p| CodeGraph::normalize_rel(p) == ".") {
+        return true;
+    }
+    let mut cs_paths: Vec<String> = Vec::new();
+    for raw_path in changed_paths {
+        let norm_rel = CodeGraph::normalize_rel(raw_path);
+        let ext = Path::new(&norm_rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("sln" | "csproj") => return true,
+            Some("cs") => cs_paths.push(norm_rel),
+            _ => {}
+        }
+    }
+    if cs_paths.is_empty() {
+        return false;
+    }
+
+    let cached_entries: Option<Vec<(String, Option<CachedFileRecord>)>> =
+        if let Ok(mut guard) = sqlite_cache.lock() {
+            let need_open = guard
+                .as_ref()
+                .is_none_or(|(cached_root, _)| cached_root != requested_root);
+            if need_open {
+                let db_path = SqliteIndexStore::db_path_for_root(requested_root);
+                if let Ok(store) = SqliteIndexStore::open(&db_path) {
+                    *guard = Some((requested_root.to_path_buf(), store));
+                }
+            }
+            guard.as_ref().map(|(_, store)| {
+                cs_paths
+                    .iter()
+                    .map(|rel| (rel.clone(), store.load_file(rel).ok().flatten()))
+                    .collect()
+            })
+        } else {
+            None
+        };
+
+    match cached_entries {
+        Some(entries) => entries
+            .iter()
+            .any(|(rel, prev)| is_structural_csharp_change(requested_root, rel, prev.as_ref())),
+        None => true,
+    }
+}
+
+struct IndexPublishOutcome {
+    summary: WorkspaceSummaryPayload,
+    dotnet_target: Option<PathBuf>,
+    workspace_trusted: bool,
+    roslyn_cache_hit: bool,
+    canon_root: PathBuf,
+    cs_pairs_snapshot: Vec<(String, u64)>,
+    current_gen: u64,
+}
+
 async fn index_workspace_impl(
     path: String,
     changed_paths: Vec<String>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceSummaryPayload, String> {
-    let requested_root = PathBuf::from(&path);
-    let requested_root = fs::canonicalize(&requested_root).unwrap_or(requested_root);
-    let current_gen = {
-        let _publish_guard = state
-            .workspace_publish_lock
-            .lock()
-            .map_err(|_| "workspace publish lock poisoned".to_string())?;
-        let current_gen = state.workspace_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut active_root = state
-            .active_root
-            .lock()
-            .map_err(|_| "active root lock poisoned".to_string())?;
-        *active_root = Some(requested_root.clone());
-        current_gen
-    };
-    let force_roslyn_refresh = if changed_paths.is_empty() {
-        false
-    } else if let Ok(mut guard) = state.sqlite_cache.lock() {
-        let need_open = guard
-            .as_ref()
-            .is_none_or(|(cached_root, _)| cached_root != &requested_root);
-        if need_open {
-            let db_path = SqliteIndexStore::db_path_for_root(&requested_root);
-            if let Ok(store) = SqliteIndexStore::open(&db_path) {
-                *guard = Some((requested_root.clone(), store));
-            }
-        }
-        if let Some((_, store)) = guard.as_ref() {
-            changed_paths
-                .iter()
-                .any(|p| is_structural_csharp_change(&requested_root, p, store))
-        } else {
-            changed_paths.iter().any(|changed_path| {
-                Path::new(changed_path).extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("cs")
-                        || ext.eq_ignore_ascii_case("csproj")
-                        || ext.eq_ignore_ascii_case("sln")
-                })
-            })
-        }
-    } else {
-        true
-    };
+    let app_bg = app.clone();
+    let workspace_gen = Arc::clone(&state.workspace_gen);
+    let open_attempt_gen = Arc::clone(&state.open_attempt_gen);
+    let workspace_publish_lock = Arc::clone(&state.workspace_publish_lock);
+    let indexer_lock = Arc::clone(&state.indexer_lock);
+    let active_root = Arc::clone(&state.active_root);
+    let watcher_lock = Arc::clone(&state.watcher);
+    let graph_lock = Arc::clone(&state.graph);
+    let sqlite_cache = Arc::clone(&state.sqlite_cache);
+    let recent_folders = Arc::clone(&state.recent_folders);
 
-    const MAX_PENDING_WATCHER_EVENTS: usize = 500;
-    let pending_watcher_events = Arc::new(Mutex::new(Some(Vec::<LiveFileEvent>::new())));
-    let app_watch = app.clone();
-    let update_root = requested_root.clone();
-    let event_root = path.clone();
-    let graph_for_watch = Arc::clone(&state.graph);
-    let generation_for_watch = Arc::clone(&state.workspace_gen);
-    let sqlite_cache_for_watch = Arc::clone(&state.sqlite_cache);
-    let process_event: Arc<dyn Fn(Vec<LiveFileEvent>) + Send + Sync> = {
-        let app_watch = app_watch.clone();
-        let graph_for_watch = Arc::clone(&graph_for_watch);
-        let generation_for_watch = Arc::clone(&generation_for_watch);
-        let update_root = update_root.clone();
-        let event_root = event_root.clone();
-        let sqlite_cache_for_watch = Arc::clone(&sqlite_cache_for_watch);
-        Arc::new(move |events| {
-            handle_workspace_fs_events(
-                &app_watch,
-                &graph_for_watch,
-                &generation_for_watch,
-                current_gen,
-                &update_root,
-                &event_root,
-                &sqlite_cache_for_watch,
-                events,
-            );
-        })
-    };
-    let pending_for_watch = Arc::clone(&pending_watcher_events);
-    let process_event_for_watch = Arc::clone(&process_event);
-    let new_watcher = match start_workspace_watcher(requested_root.clone(), move |events| {
-        let mut pending = match pending_for_watch.lock() {
-            Ok(pending) => pending,
-            Err(_) => {
-                eprintln!("Pending watcher event lock poisoned");
-                process_event_for_watch(events);
+    let outcome = tauri::async_runtime::spawn_blocking(move || -> Result<IndexPublishOutcome, String> {
+        let raw_root = PathBuf::from(&path);
+        if !raw_root.is_dir() {
+            return Err(format!(
+                "Workspace path is not a directory: {}",
+                raw_root.display()
+            ));
+        }
+        let requested_root = fs::canonicalize(&raw_root).unwrap_or_else(|_| raw_root.clone());
+        let attempt_id = claim_open_attempt(&requested_root, &open_attempt_gen)?;
+
+        let force_roslyn_refresh =
+            compute_force_roslyn_refresh(&requested_root, &changed_paths, &sqlite_cache);
+
+        const MAX_PENDING_WATCHER_EVENTS: usize = 500;
+        let pending_watcher_events = Arc::new(Mutex::new(Some(Vec::<LiveFileEvent>::new())));
+        let event_serializer = Arc::new(Mutex::new(()));
+        let published_watcher_gen = Arc::new(AtomicU64::new(0));
+        let process_event: Arc<dyn Fn(Vec<LiveFileEvent>) + Send + Sync> = {
+            let app_watch = app_bg.clone();
+            let graph_for_watch = Arc::clone(&graph_lock);
+            let generation_for_watch = Arc::clone(&workspace_gen);
+            let published_gen_for_watch = Arc::clone(&published_watcher_gen);
+            let update_root = requested_root.clone();
+            let event_root = path.clone();
+            let sqlite_cache_for_watch = Arc::clone(&sqlite_cache);
+            Arc::new(move |events| {
+                let expected_gen = published_gen_for_watch.load(Ordering::SeqCst);
+                if expected_gen == 0 {
+                    return;
+                }
+                handle_workspace_fs_events(
+                    &app_watch,
+                    &graph_for_watch,
+                    &generation_for_watch,
+                    expected_gen,
+                    &update_root,
+                    &event_root,
+                    &sqlite_cache_for_watch,
+                    events,
+                );
+            })
+        };
+        let pending_for_watch = Arc::clone(&pending_watcher_events);
+        let serializer_for_watch = Arc::clone(&event_serializer);
+        let process_event_for_watch = Arc::clone(&process_event);
+        let new_watcher = match start_workspace_watcher(requested_root.clone(), move |events| {
+            let _serial = serializer_for_watch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut pending = match pending_for_watch.lock() {
+                Ok(pending) => pending,
+                Err(_) => {
+                    eprintln!("Pending watcher event lock poisoned");
+                    process_event_for_watch(events);
+                    return;
+                }
+            };
+            if let Some(pending_events) = pending.as_mut() {
+                if pending_events.len() + events.len() <= MAX_PENDING_WATCHER_EVENTS {
+                    pending_events.extend(events);
+                } else {
+                    pending_events.clear();
+                    pending_events.push(LiveFileEvent {
+                        rel_path: ".".to_string(),
+                        action: "create".to_string(),
+                        agent_id: None,
+                        provider: Some("FS".to_string()),
+                        ts: 0,
+                    });
+                }
                 return;
             }
+            drop(pending);
+            process_event_for_watch(events);
+        }) {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                eprintln!("Failed to start workspace watcher: {err}");
+                None
+            }
         };
-        if let Some(pending_events) = pending.as_mut() {
-            if pending_events.len() + events.len() <= MAX_PENDING_WATCHER_EVENTS {
-                pending_events.extend(events);
-            } else {
-                pending_events.clear();
-                pending_events.push(LiveFileEvent {
-                    rel_path: ".".to_string(),
-                    action: "create".to_string(),
-                    agent_id: None,
-                    provider: Some("FS".to_string()),
-                    ts: 0,
-                });
-            }
-            return;
-        }
-        drop(pending);
-        process_event_for_watch(events);
-    }) {
-        Ok(watcher) => Some(watcher),
-        Err(err) => {
-            eprintln!("Failed to start workspace watcher: {err}");
-            None
-        }
-    };
 
-    let path_clone = path.clone();
-    let invalidated_paths = changed_paths.into_iter().collect::<HashSet<_>>();
-    let (prog_tx, prog_rx) = unbounded::<IndexProgress>();
-    let app_for_prog = app.clone();
-    let relay_handle = std::thread::spawn(move || {
-        let mut last_emit = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_millis(200))
-            .unwrap_or_else(std::time::Instant::now);
-        while let Ok(p) = prog_rx.recv() {
-            let now = std::time::Instant::now();
-            if p.scanned == 0 || p.scanned == p.total || now.duration_since(last_emit).as_millis() >= 80 {
-                last_emit = now;
-                let _ = app_for_prog.emit(
-                    "index-progress",
-                    IndexProgressPayload {
-                        scanned: p.scanned,
-                        total: p.total,
-                    },
-                );
+        let invalidated_paths = changed_paths.into_iter().collect::<HashSet<_>>();
+        let indexed_res: Result<CodeGraph, String> = (|| {
+            let _indexer_guard = indexer_lock
+                .lock()
+                .map_err(|_| "indexer lock poisoned".to_string())?;
+            if open_attempt_gen.load(Ordering::SeqCst) != attempt_id {
+                return Err("Workspace indexing superseded by a newer request".to_string());
             }
-        }
-    });
+            let (prog_tx, prog_rx) = unbounded::<IndexProgress>();
+            let app_for_prog = app_bg.clone();
+            let relay_handle = std::thread::spawn(move || {
+                let mut last_emit = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_millis(200))
+                    .unwrap_or_else(std::time::Instant::now);
+                while let Ok(p) = prog_rx.recv() {
+                    let now = std::time::Instant::now();
+                    if p.scanned == 0
+                        || p.scanned == p.total
+                        || now.duration_since(last_emit).as_millis() >= 80
+                    {
+                        last_emit = now;
+                        let _ = app_for_prog.emit(
+                            "index-progress",
+                            IndexProgressPayload {
+                                scanned: p.scanned,
+                                total: p.total,
+                            },
+                        );
+                    }
+                }
+            });
+            let res = indexer::index_workspace_with_invalidated_paths(
+                &raw_root,
+                Some(&prog_tx),
+                &invalidated_paths,
+            );
+            drop(prog_tx);
+            let _ = relay_handle.join();
+            res
+        })();
 
-    let workspace_gen = Arc::clone(&state.workspace_gen);
-    let indexer_lock = Arc::clone(&state.indexer_lock);
-    let indexed = tauri::async_runtime::spawn_blocking(move || {
-        let _indexer_guard = indexer_lock
+        let mut g = match indexed_res {
+            Ok(g) => g,
+            Err(err) => {
+                drop(new_watcher);
+                return Err(err);
+            }
+        };
+
+        let publish_guard = workspace_publish_lock
             .lock()
-            .map_err(|_| "indexer lock poisoned".to_string())?;
-        if workspace_gen.load(Ordering::SeqCst) != current_gen {
+            .map_err(|_| "workspace publish lock poisoned".to_string())?;
+        if open_attempt_gen.load(Ordering::SeqCst) != attempt_id {
+            drop(new_watcher);
             return Err("Workspace indexing superseded by a newer request".to_string());
         }
-        let root = PathBuf::from(&path_clone);
-        indexer::index_workspace_with_invalidated_paths(&root, Some(&prog_tx), &invalidated_paths)
-    })
-    .await
-    .map_err(|e| format!("Indexer task failed: {e}"))?;
+        let indexer_guard = indexer_lock
+            .lock()
+            .map_err(|_| "indexer lock poisoned".to_string())?;
+        let current_gen = publish_workspace_generation(
+            &workspace_gen,
+            &active_root,
+            &published_watcher_gen,
+            &requested_root,
+        )?;
 
-    let _ = relay_handle.join();
-    let g = indexed?;
+        if let Ok(mut recents) = recent_folders.lock() {
+            save_recent_folder(&raw_root, &mut recents);
+        }
 
-    let publish_guard = state
-        .workspace_publish_lock
-        .lock()
-        .map_err(|_| "workspace publish lock poisoned".to_string())?;
-    if state.workspace_gen.load(Ordering::SeqCst) != current_gen {
-        return Err("Workspace indexing superseded by a newer request".to_string());
-    }
-    let indexer_guard = state
-        .indexer_lock
-        .lock()
-        .map_err(|_| "indexer lock poisoned".to_string())?;
+        let dotnet_target = find_dotnet_target(&g.root);
+        let workspace_trusted = dotnet_target
+            .as_ref()
+            .is_some_and(|_| TrustedWorkspaceStore::load_default().is_trusted(&g.root, "roslyn"));
+        let mut roslyn_cache_hit = false;
 
-    let root = PathBuf::from(&path);
-    if let Ok(mut recents) = state.recent_folders.lock() {
-        save_recent_folder(&root, &mut recents);
-    }
-
-    let mut g = g;
-    let dotnet_target = find_dotnet_target(&g.root);
-    let workspace_trusted = dotnet_target
-        .as_ref()
-        .is_some_and(|_| TrustedWorkspaceStore::load_default().is_trusted(&g.root, "roslyn"));
-    let mut roslyn_cache_hit = false;
-
-    if workspace_trusted {
-        if let Some(ref target) = dotnet_target {
-            let key = roslyn_cache_key(target, &g.files);
-            if !force_roslyn_refresh {
-                if let Some(cached) = load_roslyn_cache(&g.root, key) {
-                    merge_roslyn_edges(&mut g, &cached);
-                    roslyn_cache_hit = true;
-                    let edge_rows = collect_persisted_edge_rows(&g);
-                    if let Err(err) = persist_edge_rows(&g.root, &edge_rows, &state.sqlite_cache) {
-                        eprintln!("Failed to persist cached Roslyn edges: {err}");
+        if workspace_trusted {
+            if let Some(ref target) = dotnet_target {
+                let key = roslyn_cache_key(target, &g.files);
+                if !force_roslyn_refresh {
+                    if let Some(cached) = load_roslyn_cache(&g.root, key) {
+                        merge_roslyn_edges(&mut g, &cached);
+                        roslyn_cache_hit = true;
+                        let edge_rows = collect_persisted_edge_rows(&g);
+                        if let Err(err) = persist_edge_rows(&g.root, &edge_rows, &sqlite_cache) {
+                            eprintln!("Failed to persist cached Roslyn edges: {err}");
+                        }
                     }
                 }
             }
         }
-    }
 
-    let file_count = g.files.len();
-    let edge_count: usize = g.imports.values().map(|v| v.len()).sum();
-    let duration_ms = g.index_duration_ms;
-    let from_cache = g.from_cache;
-    let initial_focus_id = g
-        .files
-        .iter()
-        .max_by_key(|f| {
-            let imp = g.imports.get(&f.id).map_or(0, |v| v.len());
-            let used = g.used_by.get(&f.id).map_or(0, |v| v.len());
-            imp + used
-        })
-        .map(|f| f.id);
-
-    let canon_root = g.root.clone();
-    let cs_pairs_snapshot: Vec<(String, u64)> = if dotnet_target.is_some() && !roslyn_cache_hit {
-        g.files
+        let file_count = g.files.len();
+        let edge_count: usize = g.imports.values().map(|v| v.len()).sum();
+        let duration_ms = g.index_duration_ms;
+        let from_cache = g.from_cache;
+        let initial_focus_id = g
+            .files
             .iter()
-            .filter(|f| f.language == "csharp")
-            .map(|f| (f.rel_path.clone(), f.mtime_ms))
-            .collect()
-    } else {
-        Vec::new()
-    };
+            .max_by_key(|f| {
+                let imp = g.imports.get(&f.id).map_or(0, |v| v.len());
+                let used = g.used_by.get(&f.id).map_or(0, |v| v.len());
+                imp + used
+            })
+            .map(|f| f.id);
 
-    let mut graph_guard = state
-        .graph
-        .write()
-        .map_err(|_| "graph lock poisoned".to_string())?;
-    let mut watcher_guard = state
-        .watcher
-        .lock()
-        .map_err(|_| "watcher lock poisoned".to_string())?;
-    *graph_guard = g;
-    *watcher_guard = new_watcher;
-    drop(watcher_guard);
-    drop(graph_guard);
-    let queued_events = drain_pending_watcher_events(&pending_watcher_events)?;
-    drop(indexer_guard);
-    drop(publish_guard);
-    process_event(queued_events);
+        let canon_root = g.root.clone();
+        let cs_pairs_snapshot: Vec<(String, u64)> = if dotnet_target.is_some() && !roslyn_cache_hit {
+            g.files
+                .iter()
+                .filter(|f| f.language == "csharp")
+                .map(|f| (f.rel_path.clone(), f.mtime_ms))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-    if let Some(target) = dotnet_target {
-        if !workspace_trusted {
+        let mut graph_guard = graph_lock
+            .write()
+            .map_err(|_| "graph lock poisoned".to_string())?;
+        let mut watcher_guard = watcher_lock
+            .lock()
+            .map_err(|_| "watcher lock poisoned".to_string())?;
+        *graph_guard = g;
+        let old_watcher = std::mem::replace(&mut *watcher_guard, new_watcher);
+        drop(watcher_guard);
+        drop(graph_guard);
+        drop(old_watcher);
+        drop(indexer_guard);
+        drop(publish_guard);
+
+        let _serial_guard = event_serializer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let queued_events = drain_pending_watcher_events(&pending_watcher_events)?;
+        if !queued_events.is_empty() {
+            process_event(queued_events);
+        }
+        drop(_serial_guard);
+
+        Ok(IndexPublishOutcome {
+            summary: WorkspaceSummaryPayload {
+                root: path,
+                file_count,
+                edge_count,
+                duration_ms,
+                from_cache,
+                initial_focus_id,
+            },
+            dotnet_target,
+            workspace_trusted,
+            roslyn_cache_hit,
+            canon_root,
+            cs_pairs_snapshot,
+            current_gen,
+        })
+    })
+    .await
+    .map_err(|e| format!("Indexer task failed: {e}"))??;
+
+    let edge_count = outcome.summary.edge_count;
+    if let Some(target) = outcome.dotnet_target {
+        if !outcome.workspace_trusted {
             let _ = app.emit(
                 "roslyn-status",
                 RoslynStatusPayload {
@@ -805,7 +943,7 @@ async fn index_workspace_impl(
                     edge_count,
                 },
             );
-        } else if roslyn_cache_hit {
+        } else if outcome.roslyn_cache_hit {
             let _ = app.emit(
                 "roslyn-status",
                 RoslynStatusPayload {
@@ -814,7 +952,7 @@ async fn index_workspace_impl(
                     edge_count,
                 },
             );
-        } else {
+        } else if try_claim_roslyn_run(&state.roslyn_running_gen, outcome.current_gen) {
             let target_name = target
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -832,7 +970,15 @@ async fn index_workspace_impl(
             let app_bg = app.clone();
             let gen_arc = Arc::clone(&state.workspace_gen);
             let sqlite_cache = Arc::clone(&state.sqlite_cache);
+            let roslyn_guard = RoslynRunGuard {
+                running_gen: Arc::clone(&state.roslyn_running_gen),
+                gen_id: outcome.current_gen,
+            };
+            let current_gen = outcome.current_gen;
+            let canon_root = outcome.canon_root;
+            let cs_pairs_snapshot = outcome.cs_pairs_snapshot;
             tauri::async_runtime::spawn_blocking(move || {
+                let _guard = roslyn_guard;
                 let key = roslyn_cache_key_from_pairs(&target, &cs_pairs_snapshot);
                 let cancel_check = || gen_arc.load(Ordering::SeqCst) != current_gen;
                 match run_roslyn_sidecar_with_cancel(&target, &canon_root, cancel_check) {
@@ -846,7 +992,7 @@ async fn index_workspace_impl(
                             let Ok(mut guard) = st.graph.write() else {
                                 return;
                             };
-                            if gen_arc.load(Ordering::SeqCst) != current_gen {
+                            if gen_arc.load(Ordering::SeqCst) != current_gen || guard.root != canon_root {
                                 return;
                             }
                             let new_edge_count = merge_roslyn_edges(&mut guard, &output);
@@ -899,78 +1045,83 @@ async fn index_workspace_impl(
         );
     }
 
-    Ok(WorkspaceSummaryPayload {
-        root: path,
-        file_count,
-        edge_count,
-        duration_ms,
-        from_cache,
-        initial_focus_id,
-    })
+    Ok(outcome.summary)
 }
 
 #[tauri::command]
-fn get_node_neighbors(
+async fn get_node_neighbors(
     file_id: FileId,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<NodeNeighborsPayload, String> {
-    let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
-    let f = guard
-        .files
-        .get(file_id)
-        .ok_or_else(|| format!("Invalid file_id: {file_id}"))?;
+    let graph = Arc::clone(&state.graph);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = graph.read().map_err(|_| "graph lock poisoned")?;
+        let f = guard
+            .files
+            .get(file_id)
+            .ok_or_else(|| format!("Invalid file_id: {file_id}"))?;
 
-    let imports = guard
-        .imports
-        .get(&file_id)
-        .map(|edges| {
-            edges
-                .iter()
-                .take(24)
-                .filter_map(|e| {
-                    guard.files.get(e.to_file).map(|target| NeighborEdgePayload {
-                        node: to_file_payload(&guard, target),
-                        symbol_hint: e.symbol_hint.clone(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let used_by = guard
-        .used_by
-        .get(&file_id)
-        .map(|edges| {
-            edges
-                .iter()
-                .take(24)
-                .filter_map(|e| {
-                    guard
-                        .files
-                        .get(e.from_file)
-                        .map(|caller| NeighborEdgePayload {
-                            node: to_file_payload(&guard, caller),
+        let imports = guard
+            .imports
+            .get(&file_id)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .take(24)
+                    .filter_map(|e| {
+                        guard.files.get(e.to_file).map(|target| NeighborEdgePayload {
+                            node: to_file_payload(&guard, target),
                             symbol_hint: e.symbol_hint.clone(),
                         })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
-    Ok(NodeNeighborsPayload {
-        node: to_file_payload(&guard, f),
-        imports,
-        used_by,
+        let used_by = guard
+            .used_by
+            .get(&file_id)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .take(24)
+                    .filter_map(|e| {
+                        guard
+                            .files
+                            .get(e.from_file)
+                            .map(|caller| NeighborEdgePayload {
+                                node: to_file_payload(&guard, caller),
+                                symbol_hint: e.symbol_hint.clone(),
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(NodeNeighborsPayload {
+            node: to_file_payload(&guard, f),
+            imports,
+            used_by,
+        })
     })
+    .await
+    .map_err(|e| format!("neighbors task failed: {e}"))?
 }
 
 #[tauri::command]
-fn get_file_id_by_path_cmd(rel_path: String, state: State<AppState>) -> Option<FileId> {
-    state
-        .graph
-        .read()
-        .ok()
-        .and_then(|graph| graph.file_by_rel_path(&rel_path))
+async fn get_file_id_by_path_cmd(
+    rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<Option<FileId>, String> {
+    let graph = Arc::clone(&state.graph);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(graph
+            .read()
+            .ok()
+            .and_then(|g| g.file_by_rel_path(&rel_path)))
+    })
+    .await
+    .map_err(|e| format!("file id lookup task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -979,23 +1130,18 @@ async fn search_graph(
     limit: usize,
     state: State<'_, AppState>,
 ) -> Result<Vec<SearchHitPayload>, String> {
-    let graph = Arc::clone(&state.graph);
-    tauri::async_runtime::spawn_blocking(move || {
-        let Ok(guard) = graph.read() else {
-            return Ok(Vec::new());
-        };
-        Ok(guard
-            .search(&query, limit)
-            .into_iter()
-            .map(|h| SearchHitPayload {
-                file_id: h.file_id,
-                rel_path: h.rel_path,
-                symbol: h.symbol.as_ref().map(SymbolPayload::from),
-            })
-            .collect())
-    })
-    .await
-    .map_err(|e| format!("search task failed: {e}"))?
+    let hits = state
+        .view_worker
+        .search(Arc::clone(&state.graph), query, limit)
+        .await?;
+    Ok(hits
+        .into_iter()
+        .map(|h| SearchHitPayload {
+            file_id: h.file_id,
+            rel_path: h.rel_path,
+            symbol: h.symbol.as_ref().map(SymbolPayload::from),
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -1004,20 +1150,21 @@ async fn read_file_content(
     state: State<'_, AppState>,
 ) -> Result<FileContentPayload, String> {
     const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
-    let (root, abs_path, rel_path, language) = {
-        let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
-        let f = guard
-            .files
-            .get(file_id)
-            .ok_or_else(|| format!("Invalid file_id: {file_id}"))?;
-        (
-            guard.root.clone(),
-            f.abs_path.clone(),
-            f.rel_path.clone(),
-            f.language.clone(),
-        )
-    };
+    let graph = Arc::clone(&state.graph);
     tauri::async_runtime::spawn_blocking(move || {
+        let (root, abs_path, rel_path, language) = {
+            let guard = graph.read().map_err(|_| "graph lock poisoned")?;
+            let f = guard
+                .files
+                .get(file_id)
+                .ok_or_else(|| format!("Invalid file_id: {file_id}"))?;
+            (
+                guard.root.clone(),
+                f.abs_path.clone(),
+                f.rel_path.clone(),
+                f.language.clone(),
+            )
+        };
         let (mut content, truncated) =
             app_paths::read_confined_file_capped(&root, &abs_path, MAX_PREVIEW_BYTES)
                 .map_err(|e| format!("Failed to read {rel_path}: {e}"))?;
@@ -1036,21 +1183,25 @@ async fn read_file_content(
 }
 
 #[tauri::command]
-fn get_bridge_state(state: State<AppState>) -> BridgeStatePayload {
-    let meta_path = state
-        .bridge_meta_path
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let status = state
-        .bridge_status
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or(BridgeStatusPayload {
-            connected: false,
-            reason: Some("Initializing".to_string()),
-        });
-    BridgeStatePayload { meta_path, status }
+async fn get_bridge_state(state: State<'_, AppState>) -> Result<BridgeStatePayload, String> {
+    let bridge_meta_path = Arc::clone(&state.bridge_meta_path);
+    let bridge_status = Arc::clone(&state.bridge_status);
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta_path = bridge_meta_path
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let status = bridge_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(BridgeStatusPayload {
+                connected: false,
+                reason: Some("Initializing".to_string()),
+            });
+        Ok(BridgeStatePayload { meta_path, status })
+    })
+    .await
+    .map_err(|e| format!("bridge state task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1193,105 +1344,155 @@ async fn find_symbol_references_cmd(
 }
 
 #[tauri::command]
-fn open_in_editor_cmd(
+async fn open_in_editor_cmd(
     file_id: FileId,
     line: Option<usize>,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let (root, raw_abs) = {
-        let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
-        let f = guard
-            .files
-            .get(file_id)
-            .ok_or_else(|| format!("Invalid file_id: {file_id}"))?;
-        (guard.root.clone(), f.abs_path.clone())
-    };
-    let abs_path = resolve_confined_editor_path(&root, &raw_abs)?;
+    let graph = Arc::clone(&state.graph);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (root, raw_abs) = {
+            let guard = graph.read().map_err(|_| "graph lock poisoned")?;
+            let f = guard
+                .files
+                .get(file_id)
+                .ok_or_else(|| format!("Invalid file_id: {file_id}"))?;
+            (guard.root.clone(), f.abs_path.clone())
+        };
+        let abs_path = resolve_confined_editor_path(&root, &raw_abs)?;
 
-    let target = if let Some(ln) = line {
-        format!("{}:{ln}", abs_path.display())
-    } else {
-        abs_path.display().to_string()
-    };
+        let target = if let Some(ln) = line {
+            format!("{}:{ln}", abs_path.display())
+        } else {
+            abs_path.display().to_string()
+        };
 
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        if let Some(code_exe) = find_vscode_exe() {
-            let res = std::process::Command::new(code_exe)
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            if let Some(code_exe) = find_vscode_exe() {
+                let res = std::process::Command::new(code_exe)
+                    .args(["-g", &target])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+                if res.is_ok() {
+                    return Ok(());
+                }
+            }
+            std::process::Command::new("explorer")
+                .arg(build_explorer_select_arg(&abs_path))
+                .spawn()
+                .map_err(|e| format!("Failed to open file: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if std::process::Command::new("code")
                 .args(["-g", &target])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-            if res.is_ok() {
-                return Ok(());
+                .spawn()
+                .is_err()
+            {
+                std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(&abs_path)
+                    .spawn()
+                    .map_err(|e| format!("Failed to open file: {e}"))?;
             }
         }
-        std::process::Command::new("explorer")
-            .arg(build_explorer_select_arg(&abs_path))
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {e}"))?;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = std::process::Command::new("code")
-            .args(["-g", &target])
-            .spawn();
-    }
-    Ok(())
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            if std::process::Command::new("code")
+                .args(["-g", &target])
+                .spawn()
+                .is_err()
+            {
+                let parent = abs_path.parent().unwrap_or(&abs_path);
+                std::process::Command::new("xdg-open")
+                    .arg(parent)
+                    .spawn()
+                    .map_err(|e| format!("Failed to open file: {e}"))?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("open editor task failed: {e}"))?
 }
 
 #[tauri::command]
-fn set_bridge_path(path: String, state: State<AppState>) -> Result<(), String> {
-    let valid_path = validate_bridge_meta_path(&path)?;
-    let trimmed = valid_path.to_string_lossy().into_owned();
-    if let Ok(mut guard) = state.bridge_meta_path.lock() {
-        *guard = trimmed.clone();
-    }
-    state
-        .bridge_path_tx
-        .send(valid_path)
-        .map_err(|e| format!("bridge channel closed: {e}"))
+async fn set_bridge_path(path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let bridge_meta_path = Arc::clone(&state.bridge_meta_path);
+    let bridge_path_tx = state.bridge_path_tx.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let valid_path = validate_bridge_meta_path(&path)?;
+        let trimmed = valid_path.to_string_lossy().into_owned();
+        if let Ok(mut guard) = bridge_meta_path.lock() {
+            *guard = trimmed;
+        }
+        bridge_path_tx
+            .send(valid_path)
+            .map_err(|e| format!("bridge channel closed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("set bridge path task failed: {e}"))?
 }
 
 #[tauri::command]
-fn trust_workspace_roslyn_cmd(
+async fn trust_workspace_roslyn_cmd(
     path: String,
     app: tauri::AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let requested = fs::canonicalize(Path::new(&path))
-        .map_err(|e| format!("Invalid workspace path: {e}"))?;
-    {
-        let active = state
-            .active_root
-            .lock()
-            .map_err(|_| "active root lock poisoned")?;
-        if active.as_ref() != Some(&requested) {
-            return Err("Workspace path does not match active workspace".to_string());
+    let active_root = Arc::clone(&state.active_root);
+    let graph = Arc::clone(&state.graph);
+    let gen_prep = Arc::clone(&state.workspace_gen);
+    let prep = tauri::async_runtime::spawn_blocking(move || {
+        let current_gen = gen_prep.load(Ordering::SeqCst);
+        let requested = fs::canonicalize(Path::new(&path))
+            .map_err(|e| format!("Invalid workspace path: {e}"))?;
+        {
+            let active = active_root
+                .lock()
+                .map_err(|_| "active root lock poisoned")?;
+            if active.as_ref() != Some(&requested) {
+                return Err("Workspace path does not match active workspace".to_string());
+            }
         }
-    }
-    let mut store = TrustedWorkspaceStore::load_default();
-    store.trust_workspace(&requested, "roslyn")?;
+        let mut store = TrustedWorkspaceStore::load_default();
+        store.trust_workspace(&requested, "roslyn")?;
 
-    let (dotnet_target, cs_pairs_snapshot, edge_count) = {
-        let guard = state.graph.read().map_err(|_| "graph lock poisoned")?;
-        let target = find_dotnet_target(&guard.root);
-        let edge_count = guard.imports.values().map(|v| v.len()).sum();
-        let pairs: Vec<(String, u64)> = guard
-            .files
-            .iter()
-            .filter(|f| f.language == "csharp")
-            .map(|f| (f.rel_path.clone(), f.mtime_ms))
-            .collect();
-        (target, pairs, edge_count)
-    };
+        let (dotnet_target, cs_pairs_snapshot, edge_count) = {
+            let guard = graph.read().map_err(|_| "graph lock poisoned")?;
+            if gen_prep.load(Ordering::SeqCst) != current_gen || guard.root != requested {
+                return Ok::<_, String>(None);
+            }
+            let target = find_dotnet_target(&guard.root);
+            let edge_count = guard.imports.values().map(|v| v.len()).sum();
+            let pairs: Vec<(String, u64)> = guard
+                .files
+                .iter()
+                .filter(|f| f.language == "csharp")
+                .map(|f| (f.rel_path.clone(), f.mtime_ms))
+                .collect();
+            (target, pairs, edge_count)
+        };
+        Ok::<_, String>(
+            dotnet_target.map(|target| (current_gen, requested, target, cs_pairs_snapshot, edge_count)),
+        )
+    })
+    .await
+    .map_err(|e| format!("trust workspace task failed: {e}"))??;
 
-    let Some(target) = dotnet_target else {
+    let Some((current_gen, canon_root, target, cs_pairs_snapshot, edge_count)) = prep else {
         return Ok(());
     };
-
-    let current_gen = state.workspace_gen.load(Ordering::SeqCst);
+    if !try_claim_roslyn_run(&state.roslyn_running_gen, current_gen) {
+        return Ok(());
+    }
+    let roslyn_guard = RoslynRunGuard {
+        running_gen: Arc::clone(&state.roslyn_running_gen),
+        gen_id: current_gen,
+    };
     let target_name = target
         .file_name()
         .and_then(|s| s.to_str())
@@ -1308,8 +1509,8 @@ fn trust_workspace_roslyn_cmd(
     let app_bg = app.clone();
     let gen_arc = Arc::clone(&state.workspace_gen);
     let sqlite_cache = Arc::clone(&state.sqlite_cache);
-    let canon_root = requested;
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = roslyn_guard;
         let key = roslyn_cache_key_from_pairs(&target, &cs_pairs_snapshot);
         let output = if let Some(cached) = load_roslyn_cache(&canon_root, key) {
             Ok((cached, true))
@@ -1332,7 +1533,7 @@ fn trust_workspace_roslyn_cmd(
                     let Ok(mut guard) = st.graph.write() else {
                         return;
                     };
-                    if gen_arc.load(Ordering::SeqCst) != current_gen {
+                    if gen_arc.load(Ordering::SeqCst) != current_gen || guard.root != canon_root {
                         return;
                     }
                     let count = merge_roslyn_edges(&mut guard, &out);
@@ -1382,14 +1583,27 @@ async fn get_workspace_tree_cmd(
     filter: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<WorkspaceTreeRow>, String> {
-    let graph = Arc::clone(&state.graph);
-    tauri::async_runtime::spawn_blocking(move || {
-        let guard = graph.read().map_err(|_| "graph lock poisoned")?;
-        let set: HashSet<String> = expanded_dirs.into_iter().collect();
-        Ok(flatten_workspace_tree(&guard, &set, filter.as_deref()))
-    })
-    .await
-    .map_err(|e| format!("workspace tree task failed: {e}"))?
+    let set: HashSet<String> = expanded_dirs.into_iter().collect();
+    state
+        .view_worker
+        .workspace_tree(Arc::clone(&state.graph), set, filter)
+        .await
+}
+
+#[tauri::command]
+async fn get_flow_snapshot_cmd(
+    focus_file_id: Option<FileId>,
+    selected_folder_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<FlowSnapshotPayload, String> {
+    state
+        .view_worker
+        .flow_snapshot(
+            Arc::clone(&state.graph),
+            focus_file_id,
+            selected_folder_path,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -1463,26 +1677,30 @@ async fn get_workspace_health_cmd(state: State<'_, AppState>) -> Result<Workspac
 }
 
 #[tauri::command]
-fn get_mcp_config_snippet_cmd(state: State<AppState>) -> Result<String, String> {
-    let root = state
-        .graph
-        .read()
-        .map_err(|_| "graph lock poisoned")?
-        .root
-        .to_string_lossy()
-        .to_string();
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "code-mindmap.exe".to_string());
-    let snippet = serde_json::json!({
-        "mcpServers": {
-            "code-mindmap": {
-                "command": exe,
-                "args": ["--mcp", root]
+async fn get_mcp_config_snippet_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let graph = Arc::clone(&state.graph);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = graph
+            .read()
+            .map_err(|_| "graph lock poisoned")?
+            .root
+            .to_string_lossy()
+            .to_string();
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "code-mindmap.exe".to_string());
+        let snippet = serde_json::json!({
+            "mcpServers": {
+                "code-mindmap": {
+                    "command": exe,
+                    "args": ["--mcp", root]
+                }
             }
-        }
-    });
-    serde_json::to_string_pretty(&snippet).map_err(|e| e.to_string())
+        });
+        serde_json::to_string_pretty(&snippet).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("mcp config task failed: {e}"))?
 }
 
 fn main() {
@@ -1503,19 +1721,22 @@ fn main() {
     let (path_tx, path_rx) = unbounded();
     let app_state = AppState {
         graph: Arc::new(RwLock::new(CodeGraph::default())),
-        recent_folders: Mutex::new(load_recent_folders()),
+        recent_folders: Arc::new(Mutex::new(load_recent_folders())),
         bridge_path_tx: path_tx,
-        bridge_meta_path: Mutex::new(meta_path.to_string_lossy().into_owned()),
-        bridge_status: Mutex::new(BridgeStatusPayload {
+        bridge_meta_path: Arc::new(Mutex::new(meta_path.to_string_lossy().into_owned())),
+        bridge_status: Arc::new(Mutex::new(BridgeStatusPayload {
             connected: false,
             reason: Some("Connecting...".to_string()),
-        }),
+        })),
         workspace_gen: Arc::new(AtomicU64::new(0)),
-        workspace_publish_lock: Mutex::new(()),
+        open_attempt_gen: Arc::new(AtomicU64::new(0)),
+        workspace_publish_lock: Arc::new(Mutex::new(())),
         indexer_lock: Arc::new(Mutex::new(())),
-        active_root: Mutex::new(None),
-        watcher: Mutex::new(None),
+        active_root: Arc::new(Mutex::new(None)),
+        watcher: Arc::new(Mutex::new(None)),
         sqlite_cache: Arc::new(Mutex::new(None)),
+        roslyn_running_gen: Arc::new(AtomicU64::new(0)),
+        view_worker: ViewWorkerHandle::new(),
     };
 
     tauri::Builder::default()
@@ -1524,6 +1745,53 @@ fn main() {
         .manage(app_state)
         .setup(move |app| {
             let handle = app.handle().clone();
+            let (live_tx, live_rx) = bounded::<LiveFileEvent>(512);
+
+            let batch_handle = handle.clone();
+            let batch_graph = Arc::clone(&handle.state::<AppState>().graph);
+            let _ = std::thread::Builder::new()
+                .name("live-event-batcher".to_string())
+                .spawn(move || {
+                    let mut ring = LiveEventRingBuffer::new();
+                    let mut coalesced = Vec::with_capacity(64);
+                    while let Ok(first_ev) = live_rx.recv() {
+                        ring.push(first_ev);
+                        let deadline = Instant::now() + Duration::from_millis(33);
+                        loop {
+                            while Instant::now() < deadline {
+                                match live_rx.try_recv() {
+                                    Ok(ev) => ring.push(ev),
+                                    Err(_) => break,
+                                }
+                            }
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            match live_rx.recv_deadline(deadline) {
+                                Ok(ev) => ring.push(ev),
+                                Err(RecvTimeoutError::Timeout) => break,
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        ring.drain_coalesced(&mut coalesced);
+                        if !coalesced.is_empty() {
+                            let payload: Vec<LiveEventWithId> = {
+                                let guard = batch_graph.read().ok();
+                                coalesced
+                                    .drain(..)
+                                    .map(|event| {
+                                        let file_id = guard
+                                            .as_ref()
+                                            .and_then(|g| g.file_by_rel_path(&event.rel_path));
+                                        LiveEventWithId { file_id, event }
+                                    })
+                                    .collect()
+                            };
+                            let _ = batch_handle.emit("ale-live-event-batch", payload);
+                        }
+                    }
+                });
+
             spawn_bridge_thread(meta_path, path_rx, move |msg| match msg {
                 BridgeMsg::Status(st) => {
                     if let Ok(mut guard) = handle.state::<AppState>().bridge_status.lock() {
@@ -1532,13 +1800,7 @@ fn main() {
                     let _ = handle.emit("ale-bridge-status", st);
                 }
                 BridgeMsg::Event(ev) => {
-                    let file_id = handle
-                        .state::<AppState>()
-                        .graph
-                        .read()
-                        .ok()
-                        .and_then(|g| g.file_by_rel_path(&ev.rel_path));
-                    let _ = handle.emit("ale-live-event", LiveEventWithId { file_id, event: ev });
+                    let _ = live_tx.try_send(ev);
                 }
             });
             Ok(())
@@ -1561,6 +1823,7 @@ fn main() {
             find_symbol_references_cmd,
             open_in_editor_cmd,
             get_workspace_tree_cmd,
+            get_flow_snapshot_cmd,
             get_cluster_graph_cmd,
             get_macro_layout_bin_cmd,
             get_dsm_matrix_cmd,
@@ -1587,19 +1850,36 @@ fn find_vscode_exe() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn resolve_confined_editor_path(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
     let canon_root = fs::canonicalize(root).map_err(|e| format!("Invalid workspace root: {e}"))?;
     let canon_file = fs::canonicalize(candidate).map_err(|e| format!("Invalid target path: {e}"))?;
     if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
         return Err("Target file escapes workspace boundary".to_string());
     }
-    let s = canon_file.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    let resolved = strip_windows_verbatim(&canon_file);
+    #[cfg(not(target_os = "windows"))]
+    let resolved = canon_file;
+    let s = resolved.to_string_lossy();
     if s.contains(['\r', '\n', '\0']) || s.starts_with('-') {
         return Err("Unsafe characters in target path".to_string());
     }
-    Ok(canon_file)
+    Ok(resolved)
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn build_explorer_select_arg(path: &Path) -> String {
     format!("/select,{}", path.display())
 }
@@ -1669,5 +1949,126 @@ mod tests {
         let drained = drain_pending_watcher_events(&pending).unwrap();
         assert_eq!(drained.len(), 1);
         assert!(pending.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn p1_all_tauri_commands_are_async() {
+        let src = include_str!("main.rs");
+        let lines: Vec<&str> = src.lines().collect();
+        let attr = concat!("#[", "tauri::command]");
+        let mut command_count = 0usize;
+        for (idx, line) in lines.iter().enumerate() {
+            if line.trim() == attr {
+                command_count += 1;
+                let next_sig = lines[idx + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty() && !l.starts_with("#[allow(") && !l.starts_with("//"))
+                    .expect("expected function signature after tauri::command");
+                assert!(
+                    next_sig.starts_with("async fn ") || next_sig.starts_with("pub async fn "),
+                    "command at line {} must be async fn, got: {next_sig}",
+                    idx + 1
+                );
+            }
+        }
+        assert!(
+            command_count >= 20,
+            "expected at least 20 tauri commands, found {command_count}"
+        );
+    }
+
+    #[test]
+    fn strip_windows_verbatim_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\D:\code-mindmap\src\main.rs")),
+            PathBuf::from(r"D:\code-mindmap\src\main.rs")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\repo\src\App.tsx")),
+            PathBuf::from(r"\\server\share\repo\src\App.tsx")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new("/Users/dev/repo/src/App.tsx")),
+            PathBuf::from("/Users/dev/repo/src/App.tsx")
+        );
+    }
+
+    #[test]
+    fn failed_workspace_open_preserves_watcher_active_root_and_gen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_prev = tmp.path().join("prev_repo");
+        let valid_next = tmp.path().join("next_repo");
+        let missing = tmp.path().join("missing_repo");
+        fs::create_dir_all(&valid_prev).unwrap();
+        fs::create_dir_all(&valid_next).unwrap();
+
+        let workspace_gen = AtomicU64::new(1);
+        let open_attempt_gen = AtomicU64::new(0);
+        let active_root = Mutex::new(Some(valid_prev.clone()));
+
+        // Invalid path fails before claiming attempt or touching workspace_gen / active_root
+        assert!(claim_open_attempt(&missing, &open_attempt_gen).is_err());
+        assert_eq!(workspace_gen.load(Ordering::SeqCst), 1);
+        assert_eq!(open_attempt_gen.load(Ordering::SeqCst), 0);
+        assert_eq!(active_root.lock().unwrap().as_ref(), Some(&valid_prev));
+
+        // Failed indexing before publish leaves workspace_gen and active_root untouched (zero ABA)
+        let attempt1 = claim_open_attempt(&valid_next, &open_attempt_gen).unwrap();
+        assert_eq!(attempt1, 1);
+        assert_eq!(workspace_gen.load(Ordering::SeqCst), 1);
+        assert_eq!(active_root.lock().unwrap().as_ref(), Some(&valid_prev));
+
+        // Only a successful publish advances workspace_gen strictly monotonically and updates active_root
+        let watcher_gen = AtomicU64::new(0);
+        let pub_gen = publish_workspace_generation(
+            &workspace_gen,
+            &active_root,
+            &watcher_gen,
+            &valid_next,
+        )
+        .unwrap();
+        assert_eq!(pub_gen, 2);
+        assert_eq!(watcher_gen.load(Ordering::SeqCst), 2);
+        assert_eq!(workspace_gen.load(Ordering::SeqCst), 2);
+        assert_eq!(active_root.lock().unwrap().as_ref(), Some(&valid_next));
+
+        // A later attempt advances open_attempt_gen so stale indexing checks can bail before publish
+        let third_root = tmp.path().join("third_repo");
+        fs::create_dir_all(&third_root).unwrap();
+        let attempt2 = claim_open_attempt(&valid_prev, &open_attempt_gen).unwrap();
+        let attempt3 = claim_open_attempt(&third_root, &open_attempt_gen).unwrap();
+        assert_ne!(open_attempt_gen.load(Ordering::SeqCst), attempt2);
+        assert_eq!(open_attempt_gen.load(Ordering::SeqCst), attempt3);
+        let pub_gen3 = publish_workspace_generation(
+            &workspace_gen,
+            &active_root,
+            &watcher_gen,
+            &third_root,
+        )
+        .unwrap();
+        assert_eq!(pub_gen3, 3);
+        assert_eq!(active_root.lock().unwrap().as_ref(), Some(&third_root));
+    }
+
+    #[test]
+    fn roslyn_running_gen_prevents_duplicate_concurrent_launch() {
+        let running = Arc::new(AtomicU64::new(0));
+        assert!(try_claim_roslyn_run(&running, 1));
+        assert!(!try_claim_roslyn_run(&running, 1));
+        let guard1 = RoslynRunGuard {
+            running_gen: Arc::clone(&running),
+            gen_id: 1,
+        };
+        assert!(try_claim_roslyn_run(&running, 2));
+        drop(guard1);
+        assert_eq!(running.load(Ordering::SeqCst), 2);
+        let guard2 = RoslynRunGuard {
+            running_gen: Arc::clone(&running),
+            gen_id: 2,
+        };
+        drop(guard2);
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+        assert!(try_claim_roslyn_run(&running, 2));
     }
 }

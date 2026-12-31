@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { Activity, Download, Loader2, Radio } from 'lucide-react';
 import type { Update } from '@tauri-apps/plugin-updater';
 import type {
@@ -10,7 +11,7 @@ import type {
 type StudioStatusBarProps = {
   workspace: WorkspaceSummary | null;
   roslynStatus: RoslynStatusPayload | null;
-  onTrustRoslyn?: () => void;
+  onTrustRoslyn?: () => void | Promise<void>;
   health: WorkspaceHealthPayload | null;
   healthOpen: boolean;
   onToggleHealth: () => void;
@@ -36,6 +37,31 @@ export function StudioStatusBar({
   updating,
   onInstallUpdate,
 }: StudioStatusBarProps) {
+  const [trustPending, setTrustPending] = useState(false);
+  const mountedRef = useRef(true);
+  const trustTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (trustTimerRef.current !== null) {
+        window.clearTimeout(trustTimerRef.current);
+        trustTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (roslynStatus?.status !== 'untrusted') {
+      setTrustPending(false);
+    }
+  }, [roslynStatus?.status]);
+
+  useEffect(() => {
+    setTrustPending(false);
+  }, [workspace?.root]);
+
   const wsName = workspace?.root.split(/[\\/]/).filter(Boolean).pop() ?? 'No workspace';
   const score = health?.score;
   const scoreColor =
@@ -62,13 +88,42 @@ export function StudioStatusBar({
               roslynStatus.status === 'untrusted' && onTrustRoslyn ? (
                 <button
                   type="button"
-                  onClick={onTrustRoslyn}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 transition hover:bg-[var(--bg-pill-hover)]"
+                  disabled={trustPending}
+                  onClick={() => {
+                    if (trustPending) return;
+                    setTrustPending(true);
+                    try {
+                      const maybePromise = onTrustRoslyn();
+                      if (
+                        maybePromise &&
+                        typeof (maybePromise as Promise<unknown>).finally === 'function'
+                      ) {
+                        void (maybePromise as Promise<unknown>).finally(() => {
+                          if (mountedRef.current) {
+                            setTrustPending(false);
+                          }
+                        });
+                      } else {
+                        if (trustTimerRef.current !== null) {
+                          window.clearTimeout(trustTimerRef.current);
+                        }
+                        trustTimerRef.current = window.setTimeout(() => {
+                          trustTimerRef.current = null;
+                          if (mountedRef.current) {
+                            setTrustPending(false);
+                          }
+                        }, 5000);
+                      }
+                    } catch {
+                      setTrustPending(false);
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 transition hover:bg-[var(--bg-pill-hover)] disabled:cursor-not-allowed disabled:opacity-60"
                   style={{ color: 'var(--status-warn)' }}
                   title={roslynStatus.message}
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-current" />
-                  Trust & Enable Roslyn
+                  {trustPending ? 'Enabling Roslyn…' : 'Trust & Enable Roslyn'}
                 </button>
               ) : (
                 <span

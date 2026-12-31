@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { Activity, AlertTriangle, Cpu, GitCommitHorizontal, RefreshCw, Skull, X } from 'lucide-react';
 import type { HealthFileEntry, WorkspaceHealthPayload } from '../types.ts';
 
@@ -22,8 +23,7 @@ export function HealthAuditDrawer({
   onFocusFile,
 }: HealthAuditDrawerProps) {
   const [tab, setTab] = useState<AuditTab>('cycles');
-
-  if (!open) return null;
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
 
   const score = health?.score ?? 100;
   const scoreColor =
@@ -40,6 +40,21 @@ export function HealthAuditDrawer({
     : tab === 'dead'
     ? health.deadCodeFiles
     : health.syntaxWarningFiles;
+
+  const rowVirtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => listScrollRef.current,
+    estimateSize: () => 34,
+    overscan: 8,
+  });
+
+  useEffect(() => {
+    if (listScrollRef.current) {
+      listScrollRef.current.scrollTop = 0;
+    }
+  }, [tab]);
+
+  if (!open) return null;
 
   const tabs: Array<{ id: AuditTab; label: string; count: number; color: string }> = [
     { id: 'cycles', label: 'Cycles', count: health?.cycleFiles.length ?? 0, color: 'var(--status-danger)' },
@@ -129,43 +144,61 @@ export function HealthAuditDrawer({
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+      <div ref={listScrollRef} className="min-h-0 flex-1 overflow-y-auto p-2">
         {items.length === 0 ? (
           <div className="p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
             No entries detected in this category.
           </div>
         ) : (
-          <div className="flex flex-col gap-1">
-            {items.map((item) => (
-              <button
-                key={`${tab}-${item.fileId}`}
-                type="button"
-                onClick={() => onFocusFile(item.fileId)}
-                className="cm-menu-item border border-transparent hover:border-[var(--border-subtle)]"
-                title={item.relPath}
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  {tab === 'cycles' ? (
-                    <GitCommitHorizontal className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--status-danger)' }} />
-                  ) : tab === 'god' ? (
-                    <Cpu className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--status-god)' }} />
-                  ) : tab === 'dead' ? (
-                    <Skull className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--status-info)' }} />
-                  ) : (
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--status-warn)' }} />
-                  )}
-                  <span className="font-mono-code truncate text-[11px]" style={{ color: 'var(--text-primary)' }}>
-                    {item.relPath}
-                  </span>
-                </span>
-                <span
-                  className="font-mono-code shrink-0 text-[10px]"
-                  style={{ color: 'var(--text-muted)' }}
+          <div
+            style={{
+              height: `${rowVirtualizer.getTotalSize()}px`,
+              width: '100%',
+              position: 'relative',
+            }}
+          >
+            {rowVirtualizer.getVirtualItems().map((vRow) => {
+              const item = items[vRow.index];
+              return (
+                <button
+                  key={`${tab}-${item.fileId}`}
+                  data-testid="health-audit-row"
+                  type="button"
+                  onClick={() => onFocusFile(item.fileId)}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    height: `${vRow.size}px`,
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  className="cm-menu-item border border-transparent hover:border-[var(--border-subtle)]"
+                  title={item.relPath}
                 >
-                  {item.detail}
-                </span>
-              </button>
-            ))}
+                  <span className="flex min-w-0 items-center gap-2">
+                    {tab === 'cycles' ? (
+                      <GitCommitHorizontal className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--status-danger)' }} />
+                    ) : tab === 'god' ? (
+                      <Cpu className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--status-god)' }} />
+                    ) : tab === 'dead' ? (
+                      <Skull className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--status-info)' }} />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--status-warn)' }} />
+                    )}
+                    <span className="font-mono-code truncate text-[11px]" style={{ color: 'var(--text-primary)' }}>
+                      {item.relPath}
+                    </span>
+                  </span>
+                  <span
+                    className="font-mono-code shrink-0 text-[10px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {item.detail}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         )}
       </div>

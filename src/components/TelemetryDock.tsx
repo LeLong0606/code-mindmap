@@ -1,3 +1,5 @@
+import { useRef } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import { CodePreview } from './CodePreview.tsx';
 import {
@@ -57,6 +59,13 @@ export function TelemetryDock({
   onSelectModule,
   onSwitchFlowMode,
 }: TelemetryDockProps) {
+  const logScrollRef = useRef<HTMLDivElement | null>(null);
+  const logVirtualizer = useVirtualizer({
+    count: logs.length,
+    getScrollElement: () => logScrollRef.current,
+    estimateSize: () => 22,
+    overscan: 8,
+  });
   const kpi = deriveFlowDockKpis(health, impactPayload, cycleGroupsCount, godFileCount);
 
   if (!open) {
@@ -121,35 +130,52 @@ export function TelemetryDock({
               Clear
             </button>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5 text-[10.5px]">
+          <div ref={logScrollRef} className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5 text-[10.5px]">
             {logs.length === 0 ? (
               <div className="py-6 text-center text-[10.5px] text-slate-500">
                 Waiting for file watcher or navigation events...
               </div>
             ) : (
-              <div className="flex flex-col-reverse gap-1">
-                {logs.map((entry) => (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    disabled={entry.fileId === null}
-                    onClick={() => {
-                      if (entry.fileId !== null) onFocusFile(entry.fileId);
-                    }}
-                    className="flex w-full cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-slate-800/60 disabled:cursor-default"
-                  >
-                    <span className="shrink-0 text-[9.5px] text-slate-500">
-                      {formatTimeShort(entry.ts)}
-                    </span>
-                    <span
-                      className="w-12 shrink-0 font-bold"
-                      style={{ color: entry.color }}
+              <div
+                style={{
+                  height: `${logVirtualizer.getTotalSize()}px`,
+                  width: '100%',
+                  position: 'relative',
+                }}
+              >
+                {logVirtualizer.getVirtualItems().map((vRow) => {
+                  const entry = logs[logs.length - 1 - vRow.index];
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      disabled={entry.fileId === null}
+                      onClick={() => {
+                        if (entry.fileId !== null) onFocusFile(entry.fileId);
+                      }}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vRow.size}px`,
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-slate-800/60 disabled:cursor-default"
                     >
-                      {entry.tag}
-                    </span>
-                    <span className="truncate text-slate-200">{entry.message}</span>
-                  </button>
-                ))}
+                      <span className="shrink-0 text-[9.5px] text-slate-500">
+                        {formatTimeShort(entry.ts)}
+                      </span>
+                      <span
+                        className="w-12 shrink-0 font-bold"
+                        style={{ color: entry.color }}
+                      >
+                        {entry.tag}
+                      </span>
+                      <span className="truncate text-slate-200">{entry.message}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>

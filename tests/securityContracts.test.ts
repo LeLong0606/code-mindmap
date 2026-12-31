@@ -197,3 +197,56 @@ test('tools/roslyn-graph/roslyn-graph.csproj enables NuGet lock file verificatio
     'roslyn-graph.csproj must contain <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>',
   );
 });
+
+test('package.json, src-tauri/Cargo.toml, and src-tauri/tauri.conf.json declare matching versions', () => {
+  const pkg = JSON.parse(readRepoFile('package.json')) as { version?: unknown };
+  const tauriConf = JSON.parse(readRepoFile('src-tauri/tauri.conf.json')) as { version?: unknown };
+  const cargoToml = readRepoFile('src-tauri/Cargo.toml');
+  const cargoVersionMatch = cargoToml.match(/\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+
+  assert.equal(typeof pkg.version, 'string', 'package.json version must be a string');
+  assert.equal(typeof tauriConf.version, 'string', 'tauri.conf.json version must be a string');
+  assert.ok(cargoVersionMatch, 'src-tauri/Cargo.toml [package] must declare version');
+
+  const cargoVersion = cargoVersionMatch[1];
+  assert.match(pkg.version as string, /^\d+\.\d+\.\d+/, 'package.json version must be semver');
+  assert.equal(tauriConf.version, pkg.version, 'tauri.conf.json version must match package.json');
+  assert.equal(cargoVersion, pkg.version, 'Cargo.toml version must match package.json');
+});
+
+test('tauri.conf.json bundle.targets is not restricted to Windows-only targets', () => {
+  const tauriConf = JSON.parse(readRepoFile('src-tauri/tauri.conf.json')) as {
+    bundle?: { targets?: unknown };
+  };
+  const targets = tauriConf.bundle?.targets;
+  const windowsOnly = new Set(['nsis', 'msi']);
+
+  if (typeof targets === 'string') {
+    assert.equal(targets, 'all', 'string bundle.targets must be "all"');
+  } else {
+    assert.ok(Array.isArray(targets) && targets.length > 0, 'bundle.targets must be "all" or a non-empty array');
+    assert.ok(
+      targets.some((target) => !windowsOnly.has(String(target))),
+      'bundle.targets must not be restricted to Windows-only targets',
+    );
+  }
+});
+
+test('release.yml includes --bundles app,dmg in release-macos and ci.yml includes a macos-latest check job', () => {
+  const releaseYml = readRepoFile('.github/workflows/release.yml');
+  const releaseJobs = splitWorkflowJobs(releaseYml);
+  const macosReleaseJob = releaseJobs.get('release-macos');
+  assert.ok(macosReleaseJob, 'release.yml must define release-macos');
+  assert.match(
+    macosReleaseJob,
+    /--bundles\s+app,dmg\b/,
+    'release-macos must pass --bundles app,dmg to tauri-action',
+  );
+
+  const ciYml = readRepoFile('.github/workflows/ci.yml');
+  const ciJobs = splitWorkflowJobs(ciYml);
+  const hasMacosCheck = [...ciJobs.values()].some(
+    (jobText) => /runs-on:\s*macos-latest\b/.test(jobText) && /\bcargo check\b/.test(jobText),
+  );
+  assert.equal(hasMacosCheck, true, 'ci.yml must include a macos-latest job running cargo check');
+});

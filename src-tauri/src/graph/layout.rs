@@ -1,6 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use petgraph::algo::tarjan_scc;
-use petgraph::graph::DiGraph;
 
 const MAGIC: [u8; 4] = *b"CMG1";
 const HEADER_BYTES: usize = 16;
@@ -35,13 +33,12 @@ pub fn compute_layered_layout(
         return (Vec::new(), Vec::new());
     }
 
-    let mut id_to_idx: HashMap<u32, usize> = HashMap::with_capacity(nodes.len());
-    let mut graph = DiGraph::<usize, ()>::with_capacity(nodes.len(), edges.len());
-    let mut g_nodes = Vec::with_capacity(nodes.len());
+    let n = nodes.len();
+    let mut id_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n);
+    let mut raw_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (i, &(id, _, _, _)) in nodes.iter().enumerate() {
         id_to_idx.insert(id, i);
-        g_nodes.push(graph.add_node(i));
     }
 
     let mut valid_edges = Vec::with_capacity(edges.len());
@@ -50,7 +47,7 @@ pub fn compute_layered_layout(
             continue;
         }
         if let (Some(&fi), Some(&ti)) = (id_to_idx.get(&from), id_to_idx.get(&to)) {
-            graph.add_edge(g_nodes[fi], g_nodes[ti], ());
+            raw_adj[fi].push(ti);
             valid_edges.push(LayoutEdgeRecord {
                 from,
                 to,
@@ -60,12 +57,68 @@ pub fn compute_layered_layout(
         }
     }
 
-    // Condense SCCs via Tarjan to break cycles safely before longest-path layering
-    let sccs = tarjan_scc(&graph);
-    let mut node_to_scc = vec![0usize; nodes.len()];
+    // Iterative Tarjan SCC condensation (prevents stack overflow on 5k+ chains on macOS/Unix)
+    let mut idx_counter = 0usize;
+    let mut indices = vec![None; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack = Vec::with_capacity(n.min(256));
+    let mut call_stack: Vec<(usize, usize)> = Vec::with_capacity(n.min(256));
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(idx_counter);
+        lowlink[start] = idx_counter;
+        idx_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, edge_idx)) = call_stack.last_mut() {
+            let v_id = *v;
+            let adj = &raw_adj[v_id];
+            if *edge_idx < adj.len() {
+                let w = adj[*edge_idx];
+                *edge_idx += 1;
+                if indices[w].is_none() {
+                    indices[w] = Some(idx_counter);
+                    lowlink[w] = idx_counter;
+                    idx_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    if let Some(wi) = indices[w] {
+                        lowlink[v_id] = lowlink[v_id].min(wi);
+                    }
+                }
+            } else {
+                if Some(lowlink[v_id]) == indices[v_id] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v_id {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v_id]);
+                }
+            }
+        }
+    }
+
+    let mut node_to_scc = vec![0usize; n];
     for (scc_id, comp) in sccs.iter().enumerate() {
         for &ni in comp {
-            node_to_scc[ni.index()] = scc_id;
+            node_to_scc[ni] = scc_id;
         }
     }
 
@@ -196,6 +249,7 @@ pub fn encode_binary_graph(nodes: &[LayoutNodeRect], edges: &[LayoutEdgeRecord])
     buf
 }
 
+#[cfg(test)]
 pub fn expected_binary_len(node_count: usize, edge_count: usize) -> Result<usize, String> {
     let nodes_bytes = node_count
         .checked_mul(NODE_STRIDE_BYTES)
@@ -209,6 +263,7 @@ pub fn expected_binary_len(node_count: usize, edge_count: usize) -> Result<usize
         .ok_or_else(|| "Binary graph total byte length overflow".to_string())
 }
 
+#[cfg(test)]
 pub fn decode_binary_graph(
     bytes: &[u8],
 ) -> Result<(Vec<LayoutNodeRect>, Vec<LayoutEdgeRecord>), String> {

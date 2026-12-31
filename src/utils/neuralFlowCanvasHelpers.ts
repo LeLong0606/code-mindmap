@@ -3,6 +3,43 @@ import type { CameraState } from './neuralFlowEngine.ts';
 import { screenToWorld } from './neuralFlowEngine.ts';
 import type { FlowLayoutNode } from './neuralFlowLayout.ts';
 
+export function screenToWorldInto(
+  sx: number,
+  sy: number,
+  camera: CameraState,
+  viewportW: number,
+  viewportH: number,
+  out: { x: number; y: number }
+): void {
+  out.x = (sx - viewportW / 2) / camera.zoom + camera.x;
+  out.y = (sy - viewportH / 2) / camera.zoom + camera.y;
+}
+
+export function collectVisibleNodeIndices(
+  nodes: readonly FlowLayoutNode[],
+  camera: CameraState,
+  viewportW: number,
+  viewportH: number,
+  outIndices: number[],
+  marginWorld = 48
+): number {
+  outIndices.length = 0;
+  const halfW = viewportW / 2;
+  const halfH = viewportH / 2;
+  const minX = -halfW / camera.zoom + camera.x - marginWorld;
+  const maxX = halfW / camera.zoom + camera.x + marginWorld;
+  const minY = -halfH / camera.zoom + camera.y - marginWorld;
+  const maxY = halfH / camera.zoom + camera.y + marginWorld;
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const n = nodes[i];
+    if (n.x + n.width >= minX && n.x <= maxX && n.y + n.height >= minY && n.y <= maxY) {
+      outIndices.push(i);
+    }
+  }
+  return outIndices.length;
+}
+
 export function computeVisibleNodeIds(
   nodes: readonly FlowLayoutNode[],
   camera: CameraState,
@@ -36,6 +73,9 @@ export function computeZoomAtCursor(
   minZoom = 0.18,
   maxZoom = 2.6
 ): CameraState {
+  if (wheelDeltaY === 0 || !Number.isFinite(wheelDeltaY)) {
+    return camera;
+  }
   const worldBefore = screenToWorld(cursorX, cursorY, camera, viewportW, viewportH);
   const factor = wheelDeltaY < 0 ? 1.12 : 1 / 1.12;
   const nextZoom = Math.max(minZoom, Math.min(maxZoom, camera.zoom * factor));
